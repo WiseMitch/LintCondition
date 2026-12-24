@@ -33,6 +33,23 @@ public class Audio
         fx[Ev.Minute] = Make(1.6f, t => (Sin(523, t) + Sin(1318, t) * .4f) * MathF.Exp(-(t % .5f) * 6) * .3f);
         fx[Ev.Full] = Make(.22f, t => MathF.Sign(Sin(150, t)) * MathF.Exp(-t * 14) * .2f);
         fx[Ev.QuotaMet] = Make(1f, t => (Sin(523, t) + (t > .12f ? Sin(659, t) : 0) + (t > .24f ? Sin(784, t) : 0) + (t > .36f ? Sin(1047, t) : 0)) * MathF.Exp(-t * 3) * .16f);
+        // A door-hinge creak, then a little sneaky chime.
+        fx[Ev.BreakIn] = Make(.9f, t => (Sin(170 + MathF.Sin(t * 45) * 35, t) * MathF.Exp(-t * 5) * .5f + (t > .35f ? Sin(1047, t) + Sin(1568, t) * .5f : 0) * MathF.Exp(-(t - .35f) * 6)) * .22f);
+        fx[Ev.VentFound] = Make(.6f, t => (Sin(660, t) + (t > .1f ? Sin(880, t) : 0) + (t > .2f ? Sin(1320, t) * .6f : 0)) * MathF.Exp(-t * 6) * .18f);
+        // A heavy, muffled footfall: someone big is walking nearby.
+        fx[Ev.Footfall] = Make(.22f, t => (Sin(62 - t * 60, t) + N() * .25f) * MathF.Exp(-t * 22) * .55f);
+        // A whoosh through the air.
+        fx[Ev.Swat] = Make(.3f, t => N() * MathF.Sin(MathF.PI * t / .3f) * MathF.Sin(MathF.PI * t / .3f) * .35f);
+        // Something set gently back on its shelf.
+        fx[Ev.Tidy] = Make(.25f, t => (Sin(880, t) + Sin(1320, t) * .5f) * MathF.Exp(-t * 18) * .14f);
+        // A puzzled two-note "hm?", and an alarm warble.
+        fx[Ev.Missing] = Make(.5f, t => Sin(t < .2f ? 392 : 330, t) * MathF.Exp(-(t % .2f) * 8) * .2f);
+        fx[Ev.Alarm] = Make(1.4f, t => MathF.Sign(Sin(MathF.Sin(t * 14) > 0 ? 880 : 660, t)) * MathF.Min(1, (1.4f - t) * 3) * .12f);
+        // A rising-falling "mrrOW", a nasal tone with a couple of harmonics; and a hiss and thump for the pounce.
+        fx[Ev.Meow] = Make(.7f, t => { float f = 480 + 380 * MathF.Sin(MathF.PI * MathF.Min(1, t / .55f)); float e = MathF.Min(1, t * 14) * MathF.Max(0, 1 - t / .7f); return (Sin(f, t) * .6f + Sin(f * 2, t) * .3f + Sin(f * 3, t) * .15f) * e * .22f; });
+        fx[Ev.Pounce] = Make(.5f, t => (N() * MathF.Exp(-t * 7) * .35f + Sin(90 - t * 80, t) * MathF.Exp(-MathF.Max(0, t - .12f) * 25) * (t > .12f ? .5f : 0)) * .8f);
+        // A crackle and a rising zing: you're fully charged.
+        fx[Ev.Charged] = Make(.45f, t => ((N() > .82f ? N() : 0) * MathF.Exp(-t * 9) * .5f + Sin(900 + t * 1800, t) * MathF.Min(1, t * 30) * MathF.Exp(-t * 6) * .18f));
         fx[Ev.Piano] = Make(.9f, t => (Sin(262, t) + Sin(524, t) * .5f + Sin(786, t) * .25f) * MathF.Exp(-t * 4) * .35f);
         pluck = Make(.8f, t => (Sin(220, t) + Sin(440, t) * .35f + Sin(663, t) * .12f) * MathF.Exp(-t * 7) * .22f);
         bass = Make(.6f, t => (Sin(55, t) + Sin(110, t) * .5f) * MathF.Exp(-t * 6) * .4f);
@@ -56,11 +73,13 @@ public class Audio
         if (!on || !fx.TryGetValue(e, out var s)) return;
         SetSoundVolume(s, vol); SetSoundPitch(s, pitch); PlaySound(s);
     }
+    /// <summary>Whose ears to hear through. Online, that's only this computer's bunny; otherwise everyone on screen.</summary>
+    public Func<Player, bool> Ears = _ => true;
     public void Handle(Event e, World w)
     {
         float near = 1;
-        if (e.Kind is not (Ev.Minute or Ev.Deposit or Ev.QuotaMet)) near = w.Players.Where(p => !p.Out).Select(p => Math.Clamp(1 - Vector3.Distance(p.Pos, e.Pos) / 30, 0, 1)).DefaultIfEmpty(1).Max();
-        float pitch = e.Kind switch { Ev.Piano => MathF.Pow(2, Scale[rng.Next(6)] / 12), Ev.Step => .8f + rng.NextSingle() * .4f, _ => 1 };
+        if (e.Kind is not (Ev.Minute or Ev.Deposit or Ev.QuotaMet or Ev.Missing or Ev.Alarm)) near = w.Players.Where(p => !p.Out && Ears(p)).Select(p => Math.Clamp(1 - Vector3.Distance(p.Pos, e.Pos) / (e.Kind == Ev.Footfall ? 40 : 30), 0, 1)).DefaultIfEmpty(1).Max();
+        float pitch = e.Kind switch { Ev.Piano => MathF.Pow(2, Scale[rng.Next(6)] / 12), Ev.Step or Ev.Footfall => .8f + rng.NextSingle() * .4f, _ => 1 };
         Play(e.Kind, near, pitch);
     }
 
@@ -74,8 +93,10 @@ public class Audio
             foreach (var v in w.Vacuums)
             {
                 heat = MathF.Max(heat, v.State == Vacuum.Mode.Chase && v.Stun <= 0 ? 1 : v.Alert * .4f);
-                foreach (var p in w.Players) if (p.Active && v.Stun <= 0) vol = MathF.Max(vol, Math.Clamp(1 - Vector3.Distance(p.Pos, v.Pos) / 18, 0, 1));
+                foreach (var p in w.Players) if (p.Active && Ears(p) && v.Stun <= 0) vol = MathF.Max(vol, Math.Clamp(1 - Vector3.Distance(p.Pos, v.Pos) / 18, 0, 1));
             }
+        if (w != null && !paused) foreach (var h in w.Humans) heat = MathF.Max(heat, h.State is Human.Mode.Chase or Human.Mode.Swing ? 1 : h.Alert * .4f);
+        if (w != null && !paused) foreach (var c in w.Cats) heat = MathF.Max(heat, c.State is Cat.Mode.Chase or Cat.Mode.Pounce ? 1 : c.Alert * .4f);
         SetSoundVolume(hum, vol * vol * .8f); SetSoundPitch(hum, 1 + heat * .35f);
         if (vol > 0) { if (!IsSoundPlaying(hum)) PlaySound(hum); } else StopSound(hum);
         if (paused) return;

@@ -4,16 +4,26 @@ using Raylib_cs;
 using static Raylib_cs.Raylib;
 namespace LintCondition;
 
-public class SaveData { public int Night { get; set; } = 1; public int Cash { get; set; } public int BestNight { get; set; } = 1; public int Lifetime { get; set; } public Upgrades Up { get; set; } = new(); public float Sens { get; set; } = 1; public float Volume { get; set; } = .7f; }
+public class SaveData { public int Night { get; set; } = 1; public int Cash { get; set; } public int BestNight { get; set; } = 1; public int Lifetime { get; set; } public Upgrades Up { get; set; } = new(); public float Sens { get; set; } = 1; public float Volume { get; set; } = .7f;
+    /// <summary>Last online room, host address and port typed in (never the password).</summary>
+    public string NetRoom { get; set; } = ""; public string NetAddress { get; set; } = ""; public int NetPort { get; set; } = SecureLink.Port; }
 
 public class Game
 {
-    enum Screen { Title, Help, Play, Pause, Result, Shop }
-    class Eye { public float Yaw = -MathF.PI / 2, Pitch = .38f, Dist = 6.5f; public Vector3 Look; public string Toast = ""; public float ToastT; public Camera3D Cam; }
+    enum Screen { Title, Help, Play, Pause, Result, Shop, Online, HostForm, JoinForm, Lobby }
+    class Eye { public float Yaw = -MathF.PI / 2, Pitch = .38f, Dist = 6.5f; public Vector3 Look; public string Toast = "", Room = ""; public float ToastT; public Camera3D Cam; }
 
     static readonly Color Ink = new(24, 20, 36, 255), Paper = new(246, 236, 214, 255), Gold = new(255, 200, 92, 255), Mint = new(143, 240, 192, 255), Rose = new(255, 108, 104, 255), Dim = new(178, 170, 196, 255);
     readonly Renderer gfx; readonly Audio snd; readonly string savePath; SaveData save = new();
-    Screen screen = Screen.Title; World world; readonly Eye[] eyes = { new(), new() }; int players = 1, menu; float time, acc, shake; bool quit; int earned;
+    Screen screen = Screen.Title; World world; readonly Eye[] eyes = { new(), new(), new(), new() }; int players = 1, menu; float time, acc, shake; bool quit, museum; int earned;
+    /// <summary>The players this computer controls and shows: one, both halves of split-screen, or online just its own bunny.</summary>
+    int[] local = { 0 };
+    // Online play: hosting, or a guest in someone else's game (never both), plus a join in progress and the last problem.
+    HostSession? host; ClientSession? guest; Task<SecureLink>? joining; string netMsg = "", joinAddress = "";
+    readonly string[] hostForm = { "", "", "" }, joinForm = { "", "", "" };
+    bool Online => host != null || guest != null;
+    /// <summary>Which keyboard controls a player uses: player 1's, or player 2's in split-screen.</summary>
+    int Slot(int id) => Online ? 0 : Array.IndexOf(local, id) is int k and >= 0 ? k : 0;
     float S => GetScreenHeight() / 720f;
 
     public Game()
@@ -34,13 +44,34 @@ public class Game
         try { Directory.CreateDirectory(Path.GetDirectoryName(savePath)!); File.WriteAllText(savePath, JsonSerializer.Serialize(save)); } catch { /* playing without a save is fine */ }
     }
 
+    /// <summary>The museum is played at the difficulty of the current night, but never easier than night 4.</summary>
+    int MuseumNight => Math.Max(save.Night, 4);
     void StartNight(int? seed = null)
     {
-        world = new World(seed ?? Random.Shared.Next(), save.Night, players, save.Up); gfx.SetLevel(world.Level); acc = 0; earned = 0;
-        for (int i = 0; i < 2; i++) { eyes[i].Yaw = -.2f; eyes[i].Pitch = .38f; eyes[i].Look = world.Level.Vent; eyes[i].ToastT = 0; }
-        foreach (var e in eyes) Toast(e, $"Night {save.Night}: stash ${world.Quota}. Buyer wants: {world.Wanted.Name} (double pay)", 5);
+        int s = seed ?? Random.Shared.Next(), night = museum ? MuseumNight : save.Night;
+        // Hosting: everyone in the room comes along, each on their own computer. Otherwise one or two on this screen.
+        if (host != null) { world = host.Begin(s, night, museum, save.Up); players = world.Players.Count; local = new[] { 0 }; }
+        else { world = new World(s, night, players, save.Up, museum); local = players == 2 ? new[] { 0, 1 } : new[] { 0 }; }
+        Begin();
+    }
+    /// <summary>Into a night that's been set up (here, or by the host for a guest).</summary>
+    void Begin()
+    {
+        gfx.SetLevel(world.Level); acc = 0; earned = 0; Array.Clear(pending);
+        foreach (var e in eyes) { e.Yaw = 0; e.Pitch = -.15f; e.Look = world.Level.Start; e.ToastT = 0; e.Room = ""; }
+        string head = world.Level.Museum ? $"THE MUSEUM (night {world.Night} difficulty). Priceless exhibits, tighter security. Stash ${world.Quota}" : $"Night {world.Night}: stash ${world.Quota}";
+        foreach (var e in eyes) Toast(e, $"{head}. Break in: {world.Level.BreakInHint}", 8);
+        var mine = local.ToHashSet(); snd.Ears = p => mine.Contains(p.Id);
         Go(Screen.Play);
     }
+    /// <summary>Stop hosting or leave someone's game. With a reason, it's shown on the online screen.</summary>
+    void LeaveOnline(string? why = null)
+    {
+        host?.Dispose(); guest?.Dispose(); host = null; guest = null; joining = null;
+        local = new[] { 0 }; players = 1; snd.Ears = _ => true; netMsg = why ?? "";
+        Go(why != null ? Screen.Online : Screen.Title);
+    }
+    void ToTitle() { if (Online) LeaveOnline(); else Go(Screen.Title); }
     void Go(Screen s) { screen = s; menu = 0; if (s == Screen.Play) DisableCursor(); else EnableCursor(); }
     static void Toast(Eye e, string t, float secs = 2.4f) { e.Toast = t; e.ToastT = secs; }
 
@@ -57,20 +88,28 @@ public class Game
         if (screen == Screen.Play)
         {
             if (IsKeyPressed(KeyboardKey.Escape) || IsKeyPressed(KeyboardKey.P) || !IsWindowFocused()) Go(Screen.Pause);
-            else Play(dt);
+            else Play(dt, true);
         }
-        else { gfx.Tick(dt); TitleCam(); }
+        else
+        {
+            // Resume keys are read here, not in the pause menu, so the Esc that opened the menu can't also close it in the same frame.
+            if (screen == Screen.Pause && (IsKeyPressed(KeyboardKey.Escape) || IsKeyPressed(KeyboardKey.P))) Go(Screen.Play);
+            else if (screen == Screen.Pause && Online) Play(dt, false); // online the night goes on for everyone else
+            else { gfx.Tick(dt); TitleCam(); }
+        }
+        NetIdle();
         snd.Update(dt, screen == Screen.Play ? world : null, screen == Screen.Pause);
         BeginDrawing(); DrawAll(); EndDrawing();
     }
 
     // ---- input ---------------------------------------------------------------------------
-    readonly PlayerInput[] pending = new PlayerInput[2];
-    PlayerInput Read(int i, float dt)
+    readonly PlayerInput[] pending = new PlayerInput[World.MaxPlayers];
+    /// <summary>Player <paramref name="id"/>'s controls: keyboard set <paramref name="slot"/> (0 is WASD and mouse, 1 the arrows) plus a gamepad.</summary>
+    PlayerInput Read(int id, int slot, float dt)
     {
-        var e = eyes[i]; var r = new PlayerInput(); Vector2 m = default;
+        int i = slot; var e = eyes[id]; var r = new PlayerInput(); Vector2 m = default;
         bool D(KeyboardKey k) => IsKeyDown(k); bool P(KeyboardKey k) => IsKeyPressed(k);
-        int pad = players == 1 ? 0 : IsGamepadAvailable(1) ? i : i == 1 ? 0 : -1;
+        int pad = local.Length == 1 ? 0 : IsGamepadAvailable(1) ? i : i == 1 ? 0 : -1;
         if (i == 0)
         {
             m.X = (D(KeyboardKey.D) ? 1 : 0) - (D(KeyboardKey.A) ? 1 : 0); m.Y = (D(KeyboardKey.W) ? 1 : 0) - (D(KeyboardKey.S) ? 1 : 0);
@@ -93,28 +132,60 @@ public class Game
             r.Jump |= B(GamepadButton.RightFaceDown); r.JumpPressed |= Q(GamepadButton.RightFaceDown); r.Sprint |= B(GamepadButton.LeftTrigger1) || B(GamepadButton.RightTrigger2); r.Creep |= B(GamepadButton.LeftTrigger2) || B(GamepadButton.RightFaceRight);
             r.GrabPressed |= Q(GamepadButton.RightFaceLeft); r.GrabHeld |= B(GamepadButton.RightFaceLeft); r.TossPressed |= Q(GamepadButton.RightFaceUp) || Q(GamepadButton.RightTrigger1);
         }
-        e.Pitch = Math.Clamp(e.Pitch, -.5f, 1.3f);
+        e.Pitch = Math.Clamp(e.Pitch, -1.35f, 1.35f);
         var f = new Vector2(-MathF.Sin(e.Yaw), -MathF.Cos(e.Yaw)); var right = new Vector2(-f.Y, f.X);
-        r.Move = f * m.Y + right * m.X; r.Aim = new(f.X, -MathF.Sin(e.Pitch - .38f), f.Y); return r;
+        r.Move = f * m.Y + right * m.X; r.Aim = new(f.X, -MathF.Sin(e.Pitch), f.Y); return r;
     }
 
-    void Play(float dt)
+    /// <summary>One frame of a night. <paramref name="control"/> is false while paused online: the night carries on, but this
+    /// computer's bunny stands still.</summary>
+    void Play(float dt, bool control)
     {
-        for (int i = 0; i < players; i++)
+        if (guest != null)
         {
-            var n = Read(i, dt); var o = pending[i];
-            // A press must survive until a simulation step consumes it.
-            n.JumpPressed |= o.JumpPressed; n.GrabPressed |= o.GrabPressed; n.TossPressed |= o.TossPressed; pending[i] = n;
+            // A guest only sends its controls and shows whatever the host says happened.
+            var me = local[0]; guest.SendInput(control ? Read(me, 0, dt) : new PlayerInput { Aim = pending[me].Aim }, dt);
+            var evs = new List<Event>(); guest.Pump(evs); world.Events.AddRange(evs);
+            if (guest.Ended != null) { LeaveOnline(guest.Ended); return; }
         }
-        acc += dt; const float h = 1 / 120f;
-        while (acc >= h)
+        else
         {
-            acc -= h; world.Update(pending, h);
-            for (int i = 0; i < 2; i++) { pending[i].JumpPressed = pending[i].GrabPressed = pending[i].TossPressed = false; }
+            foreach (int id in local)
+            {
+                var n = control ? Read(id, Slot(id), dt) : default; var o = pending[id];
+                // A press must survive until a simulation step consumes it.
+                n.JumpPressed |= o.JumpPressed; n.GrabPressed |= o.GrabPressed; n.TossPressed |= o.TossPressed; pending[id] = n;
+            }
+            host?.Pump(pending);
+            acc += dt; const float h = 1 / 120f;
+            while (acc >= h)
+            {
+                acc -= h; world.Update(pending, h);
+                for (int i = 0; i < pending.Length; i++) { pending[i].JumpPressed = pending[i].GrabPressed = pending[i].TossPressed = false; }
+            }
+            host?.Send(dt); // before Feedback clears this frame's events
         }
         Feedback(); gfx.Tick(dt); shake = MathF.Max(0, shake - dt * 2);
-        for (int i = 0; i < players; i++) Follow(i, dt);
+        foreach (int id in local) Follow(id, dt);
         if (world.Won || world.Lost) Finish();
+    }
+
+    /// <summary>Online upkeep outside a night: the lobby, a join in progress, and a guest waiting for the next night.</summary>
+    void NetIdle()
+    {
+        if (joining is { IsCompleted: true } j)
+        {
+            joining = null;
+            if (j.IsCompletedSuccessfully) { guest = new ClientSession(j.Result, joinAddress); netMsg = ""; Go(Screen.Lobby); }
+            else { netMsg = j.Exception?.InnerException?.Message ?? "Couldn't join"; }
+        }
+        if (host != null && screen is not (Screen.Play or Screen.Pause)) host.Lobby();
+        if (guest != null && screen is not (Screen.Play or Screen.Pause))
+        {
+            var evs = new List<Event>(); guest.Pump(evs);
+            if (guest.Ended != null) { LeaveOnline(guest.Ended); return; }
+            if (guest.NewNight && guest.World != null) { guest.NewNight = false; world = guest.World; players = world.Players.Count; local = new[] { guest.You }; museum = world.Level.Museum; Begin(); }
+        }
     }
 
     void Feedback()
@@ -130,34 +201,50 @@ public class Game
                 case Ev.Captured: gfx.Burst(e.Pos + Vector3.UnitY * .5f, 40, lint, 5); shake = 1; break;
                 case Ev.Stomp: gfx.Burst(e.Pos + Vector3.UnitY, 18, new Color(120, 190, 255, 255), 3); shake = .5f; break;
                 case Ev.Peck: gfx.Burst(e.Pos, 20, new Color(255, 160, 170, 255), 3); shake = .5f; break;
+                case Ev.Swat: gfx.Burst(e.Pos + Vector3.UnitY * .3f, 14, lint, 2.5f); break;
+                case Ev.Pounce: gfx.Burst(e.Pos + Vector3.UnitY * .5f, 24, lint, 3.5f); shake = .6f; break;
                 case Ev.Chip: gfx.Burst(e.Pos, 10, Color.White, 2); break;
             }
-            if (e.Text.Length > 1) for (int i = 0; i < players; i++) if (e.Player < 0 || e.Player == i) Toast(eyes[i], e.Text, e.Kind is Ev.QuotaMet or Ev.Minute ? 4 : 2);
+            if (e.Text.Length > 1) foreach (int i in local) if (e.Player < 0 || e.Player == i) Toast(eyes[i], e.Text, e.Kind is Ev.QuotaMet or Ev.Minute ? 4 : 2);
         }
         world.Events.Clear();
     }
 
+    /// <summary>First person: the camera sits at the bunny's eyes. A player who is out watches through their partner's eyes.</summary>
     void Follow(int i, float dt)
     {
-        var e = eyes[i]; var p = world.Players[i]; if (p.Out && players > 1) p = world.Players[1 - i];
-        e.ToastT -= dt; var look = p.Pos + new Vector3(0, 1.15f, 0);
-        e.Look = Vector3.Distance(e.Look, look) > 12 ? look : Vector3.Lerp(e.Look, look, 1 - MathF.Exp(-16 * dt));
-        var dir = new Vector3(MathF.Sin(e.Yaw) * MathF.Cos(e.Pitch), MathF.Sin(e.Pitch), MathF.Cos(e.Yaw) * MathF.Cos(e.Pitch));
-        float free = MathF.Max(1.1f, world.Level.Ray(e.Look, dir, 6.8f) - .3f);
-        e.Dist = free < e.Dist ? free : e.Dist + (free - e.Dist) * (1 - MathF.Exp(-5 * dt));
-        var j = shake * .12f * new Vector3(MathF.Sin(time * 71), MathF.Sin(time * 83), 0);
-        e.Cam = new Camera3D(e.Look + dir * e.Dist + j, e.Look + j, Vector3.UnitY, 62, CameraProjection.Perspective);
+        var e = eyes[i]; var p = Viewed(i); var aim = e;
+        // Out for the night: watch through someone else's eyes (their own camera if they're on this screen, else where they face).
+        if (p != world.Players[i]) aim = local.Contains(p.Id) ? eyes[p.Id] : new Eye { Yaw = p.Facing + MathF.PI, Pitch = 0 };
+        e.ToastT -= dt;
+        float run = MathF.Min(1, new Vector2(p.Vel.X, p.Vel.Z).Length() / 6);
+        float h = (p.Creeping && p.Grounded ? .42f : .62f) + (p.Grounded ? MathF.Sin(p.Bob * 3.2f) * .035f * run : 0);
+        var eye = p.Pos + new Vector3(0, h, 0);
+        // Follow exactly sideways; ease only vertically so stepping onto rugs and ledges doesn't jolt the view.
+        e.Look = Vector3.Distance(e.Look, eye) > 3 ? eye : new(eye.X, e.Look.Y + (eye.Y - e.Look.Y) * (1 - MathF.Exp(-22 * dt)), eye.Z);
+        var fwd = new Vector3(-MathF.Sin(aim.Yaw) * MathF.Cos(aim.Pitch), -MathF.Sin(aim.Pitch), -MathF.Cos(aim.Yaw) * MathF.Cos(aim.Pitch));
+        var j = shake * .06f * new Vector3(MathF.Sin(time * 71), MathF.Sin(time * 83), 0);
+        e.Cam = new Camera3D(e.Look + j, e.Look + j + fwd, Vector3.UnitY, 75, CameraProjection.Perspective);
     }
     void TitleCam()
     {
         if (screen is Screen.Pause or Screen.Play) return;
-        var p = world.Players[0]; p.Pos = world.Level.Vent + new Vector3(0, .13f, 0); p.Facing = MathF.PI / 2; p.Vel = default; float a = -MathF.PI / 2 + MathF.PI + MathF.Sin(time * .15f) * .35f;
-        var at = p.Pos + new Vector3(0, .95f, 0); eyes[0].Cam = new Camera3D(at + new Vector3(MathF.Sin(a) * 4.2f, .75f, MathF.Cos(a) * 4.2f), at + new Vector3(0, .1f, 1.5f), Vector3.UnitY, 55, CameraProjection.Perspective);
+        // Look at the bunny on the vent from inside the room, whichever wall the vent is on.
+        var n = world.Level.VentNormal; var t = new Vector3(n.Z, 0, n.X);
+        var p = world.Players[0]; p.Pos = world.Level.Vent + new Vector3(0, .13f, 0); p.Facing = MathF.Atan2(n.X, n.Z); p.Vel = default; float a = -MathF.PI / 2 + MathF.PI + MathF.Sin(time * .15f) * .35f;
+        var at = p.Pos + new Vector3(0, .95f, 0); eyes[0].Cam = new Camera3D(at + (n * MathF.Sin(a) + t * MathF.Cos(a)) * 4.2f + new Vector3(0, .75f, 0), at + new Vector3(0, .1f, 0) + t * 1.5f, Vector3.UnitY, 55, CameraProjection.Perspective);
     }
 
     void Finish()
     {
-        if (world.Won) { earned = world.Banked; save.Cash += earned; save.Lifetime += earned; save.Night++; save.BestNight = Math.Max(save.BestNight, save.Night); }
+        if (guest != null)
+        {
+            // A guest keeps the night's haul in their own savings too; the host decides what happens next.
+            earned = world.Won ? world.Banked : 0; if (world.Won) { save.Cash += earned; save.Lifetime += earned; }
+            Save(); Go(Screen.Result); return;
+        }
+        host?.Reopen(); // friends can join between nights
+        if (world.Won) { earned = world.Banked; save.Cash += earned; save.Lifetime += earned; if (!museum) save.Night++; save.BestNight = Math.Max(save.BestNight, save.Night); }
         else { earned = -(save.Cash / 4); save.Cash += earned; }
         Save(); Go(Screen.Result);
     }
@@ -171,18 +258,21 @@ public class Game
     }
     static void Panel(float x, float y, float w, float h, float a = .8f) => DrawRectangleRounded(new Rectangle(x, y, w, h), MathF.Min(1, 20 / MathF.Min(w, h)), 6, Fade(Ink, a));
 
+    /// <summary>Whose eyes view i looks through: their own, or their partner's once they are out.</summary>
+    Player Viewed(int i) => world.Players[i].Out ? world.Players.FirstOrDefault(q => !q.Out && q.Id != i) ?? world.Players[i] : world.Players[i];
+
     void DrawAll()
     {
         float W = GetScreenWidth(), H = GetScreenHeight(), s = S;
         gfx.Shadows(world, time); ClearBackground(new Color(10, 11, 20, 255));
         bool live = screen is Screen.Play or Screen.Pause;
-        if (live && players == 2)
+        if (live && local.Length == 2)
         {
-            for (int i = 0; i < 2; i++) { var r = new Rectangle(i * W / 2, 0, W / 2, H); gfx.View(world, eyes[i].Cam, time, r, null); }
-            for (int i = 0; i < 2; i++) Hud(i, new Rectangle(i * W / 2, 0, W / 2, H));
+            for (int i = 0; i < 2; i++) { var r = new Rectangle(i * W / 2, 0, W / 2, H); gfx.View(world, eyes[local[i]].Cam, time, r, Viewed(local[i])); }
+            for (int i = 0; i < 2; i++) Hud(local[i], new Rectangle(i * W / 2, 0, W / 2, H));
             DrawRectangleRec(new Rectangle(W / 2 - 2 * s, 0, 4 * s, H), Ink); Shared(W);
         }
-        else { var r = new Rectangle(0, 0, W, H); gfx.View(world, eyes[0].Cam, time, r, null); if (live) { Hud(0, r); Shared(W); } }
+        else { int me = live ? local[0] : 0; var r = new Rectangle(0, 0, W, H); gfx.View(world, eyes[me].Cam, time, r, live ? Viewed(me) : null); if (live) { Hud(me, r); Shared(W); } }
 
         switch (screen)
         {
@@ -190,30 +280,45 @@ public class Game
                 DrawRectangleGradientH(0, 0, (int)(W * .62f), (int)H, Fade(Ink, .92f), Fade(Ink, 0));
                 Text("LINT", 70 * s, 90 * s, 110 * s, Paper); Text("CONDITION", 70 * s, 185 * s, 70 * s, Gold);
                 Text("A dust bunny's guide to after-hours antiques", 74 * s, 268 * s, 20 * s, Dim);
-                int c = Menu(74 * s, 330 * s, $"Solo: night {save.Night}", $"Split-screen co-op: night {save.Night}", "How to play", save.Night > 1 || save.Cash > 0 ? "Start over from night 1" : "", "Quit");
-                if (c is 0 or 1) { players = c + 1; StartNight(); }
-                else if (c == 2) Go(Screen.Help); else if (c == 3) { save = new SaveData { BestNight = save.BestNight, Lifetime = save.Lifetime, Sens = save.Sens }; Save(); } else if (c == 4) quit = true;
+                step = 43;
+                int c = Menu(74 * s, 306 * s, $"Solo: night {save.Night}", $"Split-screen co-op: night {save.Night}", "Online co-op: up to 4 players", "Museum heist: solo", "Museum heist: split-screen co-op", "How to play", save.Night > 1 || save.Cash > 0 ? "Start over from night 1" : "", "Quit");
+                step = 48;
+                if (c is 0 or 1 or 3 or 4) { players = c is 1 or 4 ? 2 : 1; museum = c >= 3; StartNight(); }
+                else if (c == 2) { netMsg = ""; Go(Screen.Online); }
+                else if (c == 5) Go(Screen.Help); else if (c == 6) { save = new SaveData { BestNight = save.BestNight, Lifetime = save.Lifetime, Sens = save.Sens, NetRoom = save.NetRoom, NetAddress = save.NetAddress, NetPort = save.NetPort }; Save(); } else if (c == 7) quit = true;
                 Text($"Cash ${save.Cash}   Furthest night {save.BestNight}   Lifetime haul ${save.Lifetime}", 74 * s, H - 50 * s, 20 * s, Dim); break;
             case Screen.Help: Help(W, H, s); break;
             case Screen.Pause:
                 DrawRectangle(0, 0, (int)W, (int)H, Fade(Ink, .65f)); Text("PAUSED", W / 2, 130 * s, 60 * s, Paper, .5f);
-                int k = Menu(W / 2 - 190 * s, 240 * s, "Resume", $"Mouse sensitivity  < {save.Sens:0.0} >", $"Volume  < {snd.Volume * 100:0}% >", "Abandon night");
+                if (Online) Text("Online: the night carries on while you're paused", W / 2, 200 * s, 20 * s, Gold, .5f);
+                int k = Menu(W / 2 - 190 * s, 240 * s, "Resume", $"Mouse sensitivity  < {save.Sens:0.0} >", $"Volume  < {snd.Volume * 100:0}% >", host != null ? "Close the room (ends it for everyone)" : guest != null ? "Leave the game" : "Abandon night");
                 int dx = (IsKeyPressed(KeyboardKey.Right) ? 1 : 0) - (IsKeyPressed(KeyboardKey.Left) ? 1 : 0);
                 if (k == 1 || (menu == 1 && dx != 0)) { save.Sens += (dx == 0 ? 1 : dx) * .2f; if (save.Sens > 2.41f) save.Sens = .2f; if (save.Sens < .19f) save.Sens = .2f; }
                 if (k == 2 || (menu == 2 && dx != 0)) { snd.Volume += (dx == 0 ? 1 : dx) * .1f; if (snd.Volume > 1.01f) snd.Volume = 0; if (snd.Volume < 0) snd.Volume = 0; }
-                if (k == 0 || IsKeyPressed(KeyboardKey.Escape)) Go(Screen.Play); if (k == 3) { Save(); Go(Screen.Title); } break;
+                if (k == 0) Go(Screen.Play); if (k == 3) { Save(); ToTitle(); } break;
             case Screen.Result:
                 DrawRectangle(0, 0, (int)W, (int)H, Fade(Ink, .7f)); Text(world.EndText, W / 2, 130 * s, 50 * s, world.Won ? Mint : Rose, .5f);
                 Text($"Stashed ${world.Banked} of ${world.Total}   (quota ${world.Quota})", W / 2, 215 * s, 30 * s, Paper, .5f);
                 Text(world.Won ? $"${earned} added to your savings" : earned < 0 ? $"${-earned} of your savings got vacuumed up too" : "Nothing lost but dignity", W / 2, 262 * s, 20 * s, Gold, .5f);
-                int q = Menu(W / 2 - 190 * s, 340 * s, "Visit the workshop", world.Won ? $"On to night {save.Night}" : $"Retry night {save.Night}", "Title screen");
-                if (q == 0) Go(Screen.Shop); else if (q == 1) StartNight(); else if (q == 2) Go(Screen.Title); break;
+                if (guest != null)
+                {
+                    Text("Waiting for the host to start the next night...", W / 2, 300 * s, 20 * s, Dim, .5f);
+                    if (Menu(W / 2 - 190 * s, 340 * s, "Leave the game") == 0) LeaveOnline(); break;
+                }
+                if (host != null) Text($"Room \"{host.Net.Room}\": {host.Players} of {World.MaxPlayers} players. Whoever's in when you start comes along", W / 2, 300 * s, 20 * s, Dim, .5f);
+                int q = Menu(W / 2 - 190 * s, 340 * s, "Visit the workshop", museum ? "Rob the museum again" : world.Won ? $"On to night {save.Night}" : $"Retry night {save.Night}", host != null ? "Close the room" : "Title screen");
+                if (q == 0) Go(Screen.Shop); else if (q == 1) StartNight(); else if (q == 2) ToTitle(); break;
             case Screen.Shop: Shop(W, H, s); break;
+            case Screen.Online: OnlineMenu(W, H, s); break;
+            case Screen.HostForm: HostForm(W, H, s); break;
+            case Screen.JoinForm: JoinForm(W, H, s); break;
+            case Screen.Lobby: Lobby(W, H, s); break;
         }
         if (live) return;
         Text("F11 full screen", W - 20 * s, H - 50 * s, 20 * s, Dim, 1);
     }
 
+    float step = 48;
     int Menu(float x, float y, params string[] items)
     {
         float s = S; int hit = -1, n = items.Length; 
@@ -228,7 +333,7 @@ public class Game
             if (over && IsMouseButtonPressed(MouseButton.Left)) { menu = i; hit = i; }
             if (menu == i) { DrawRectangleRounded(r, .4f, 6, Gold); DrawTextEx(GetFontDefault(), items[i], new(x, yy + 3 * s), 20 * s, 2 * s, Ink); }
             else Text(items[i], x, yy + 3 * s, 20 * s, Paper);
-            yy += 48 * s;
+            yy += step * s;
         }
         if (IsKeyPressed(KeyboardKey.Enter) || IsGamepadButtonPressed(0, GamepadButton.RightFaceDown)) hit = menu;
         return hit;
@@ -237,17 +342,25 @@ public class Game
     void Help(float W, float H, float s)
     {
         DrawRectangle(0, 0, (int)W, (int)H, Fade(Ink, .86f)); float x = W / 2 - 560 * s; Text("HOW TO PLAY", x, 40 * s, 40 * s, Gold);
+        // Kept to a dozen short lines so they clear the controls table below and the right-hand edge.
         string[] t = {
-            "Climb the furniture, stick loot to your fluff, and carry it to the glowing floor vent.",
+            "Break in from the garden: letterbox, open window, or go round for the side window and cat flap.",
+            "Stick loot to your fluff. At 75% load you're slow, tire and lose static fast; 9+ can't climb.",
             "Meet the quota, then hold grab on the vent to leave. Stay longer for more cash.",
-            "Hold jump against anything vertical to cling and climb until your static runs out.",
+            "Creep to crawl under chairs, sofas and benches: there, nothing can reach you, not even the cat.",
+            "Hold jump on walls to climb on static. It won't refill: sprint on the floor to charge it (rugs best).",
             "The robot vacuum sees what its light touches and hears footsteps, thuds and piano keys.",
-            "It cannot climb, and it will not touch you on the vent. Drop onto its back from high up to reboot it.",
+            "It can't climb or touch you on the vent. Drop onto its back from high up to reboot it.",
             "Toss loot to make a distracting noise. Fragile pieces lose half their value if they land hard.",
-            "From night 3 a flying feather duster guards the high shelves. Creep or drop to shake it off." };
-        for (int i = 0; i < t.Length; i++) { DrawCircle((int)(x + 6 * s), (int)(120 * s + i * 34 * s), 4 * s, Mint); Text(t[i], x + 24 * s, 110 * s + i * 34 * s, 20 * s, Paper); }
-        string[,] k = { { "", "Player 1", "Player 2", "Gamepad" }, { "Move", "WASD", "Arrow keys", "Left stick" }, { "Look", "Mouse", ", and .", "Right stick" }, { "Jump / climb", "Space", "Right Shift", "A" }, { "Grab / leave", "E or left click", "Enter", "X" }, { "Toss", "Q or right click", "Backspace", "Y or RB" }, { "Sprint", "Left Shift", "Right Ctrl", "LB or RT" }, { "Creep", "Left Ctrl or C", "/", "B or LT" } };
-        for (int r = 0; r < 8; r++) for (int c = 0; c < 4; c++) Text(k[r, c], x + (c == 0 ? 0 : -60 + c * 280) * s, (372 + r * 32) * s, 20 * s, r == 0 ? Gold : c == 0 ? Dim : Paper);
+            "From night 3 a flying feather duster guards the high shelves. Creep or drop to shake it off.",
+            "A maid sweeps every room, spots you up high and puts strays back where they belong.",
+            "Only she or the guard calls the vacuums: every third empty display spot sends them hunting.",
+            "The cat prowls house and garden, pounces, climbs after you, and its meow calls the maid.",
+            "Museum heist (title menu): pricier exhibits, more security, and a guard with a baton.",
+            "Any hit but a vacuum's makes you drop everything. Hit again with nothing and you lose a life." };
+        for (int i = 0; i < t.Length; i++) { DrawCircle((int)(x + 6 * s), (int)(120 * s + i * 24 * s), 4 * s, Mint); Text(t[i], x + 24 * s, 110 * s + i * 24 * s, 20 * s, Paper); }
+        string[,] k = { { "", "Player 1", "Player 2", "Gamepad" }, { "Move", "WASD", "Arrow keys", "Left stick" }, { "Look", "Mouse", ", and .", "Right stick" }, { "Jump / climb", "Space", "Right Shift", "A" }, { "Grab / leave", "E or left click", "Enter", "X" }, { "Toss", "Q or right click", "Backspace", "Y or RB" }, { "Sprint", "Left Shift", "Right Ctrl", "LB or RT" }, { "Creep / crouch", "Left Ctrl or C", "/", "B or LT" } };
+        for (int r = 0; r < 8; r++) for (int c = 0; c < 4; c++) Text(k[r, c], x + (c == 0 ? 0 : -60 + c * 280) * s, (446 + r * 28) * s, 20 * s, r == 0 ? Gold : c == 0 ? Dim : Paper);
         Text("Esc or click to go back", W / 2, H - 50 * s, 20 * s, Dim, .5f);
         if (IsKeyPressed(KeyboardKey.Escape) || IsKeyPressed(KeyboardKey.Enter) || IsMouseButtonPressed(MouseButton.Left) || IsGamepadButtonPressed(0, GamepadButton.RightFaceRight)) Go(Screen.Title);
     }
@@ -256,7 +369,7 @@ public class Game
     {
         DrawRectangle(0, 0, (int)W, (int)H, Fade(Ink, .8f)); float x = W / 2 - 440 * s;
         Text("WORKSHOP", x, 60 * s, 50 * s, Gold); Text($"${save.Cash}", x + 880 * s, 66 * s, 40 * s, Mint, 1);
-        var names = new string[6]; for (int i = 0; i < 5; i++) names[i] = Upgrades.Info[i].Name; names[5] = $"Start night {save.Night}";
+        var names = new string[6]; for (int i = 0; i < 5; i++) names[i] = Upgrades.Info[i].Name; names[5] = museum ? "Back to the museum" : $"Start night {save.Night}";
         int c = Menu(x, 160 * s, names);
         for (int i = 0; i < 5; i++)
         {
@@ -268,7 +381,133 @@ public class Game
         {
             int cost = save.Up.Cost(c); if (save.Cash >= cost) { save.Cash -= cost; save.Up.Levels[c]++; Save(); snd.Play(Ev.Deposit); } else snd.Play(Ev.Full);
         }
-        if (c == 5) StartNight(); if (IsKeyPressed(KeyboardKey.Escape)) Go(Screen.Title);
+        if (c == 5) StartNight(); if (IsKeyPressed(KeyboardKey.Escape)) { if (host != null) Go(Screen.Result); else Go(Screen.Title); }
+    }
+
+    // ---- online ----------------------------------------------------------------------------
+    void OnlineMenu(float W, float H, float s)
+    {
+        DrawRectangle(0, 0, (int)W, (int)H, Fade(Ink, .82f)); float x = W / 2 - 300 * s;
+        Text("ONLINE CO-OP", x, 60 * s, 50 * s, Gold);
+        Text("Up to 4 players, each on their own computer. One of you hosts: their PC runs the game.", x, 130 * s, 20 * s, Paper);
+        Text("Everyone needs the room name and password. The link is encrypted end to end.", x, 158 * s, 20 * s, Dim);
+        int c = Menu(x, 220 * s, "Host a game", "Join a game", "Back");
+        if (netMsg != "") Text(netMsg, x, 390 * s, 20 * s, Rose);
+        if (c == 0) { hostForm[0] = hostForm[0] == "" ? save.NetRoom : hostForm[0]; hostForm[2] = save.NetPort.ToString(); netMsg = ""; Go(Screen.HostForm); }
+        else if (c == 1) { joinForm[0] = joinForm[0] == "" ? save.NetAddress : joinForm[0]; joinForm[1] = joinForm[1] == "" ? save.NetRoom : joinForm[1]; netMsg = ""; Go(Screen.JoinForm); }
+        else if (c == 2 || IsKeyPressed(KeyboardKey.Escape)) Go(Screen.Title);
+    }
+
+    void HostForm(float W, float H, float s)
+    {
+        DrawRectangle(0, 0, (int)W, (int)H, Fade(Ink, .82f)); float x = W / 2 - 400 * s;
+        Text("HOST A GAME", x, 60 * s, 50 * s, Gold);
+        Text("Pick a room name and a password (8+ characters) and tell your friends both. Only players", x, 130 * s, 20 * s, Paper);
+        Text("with both get in, and the password itself never crosses the network.", x, 156 * s, 20 * s, Paper);
+        int c = Form(x, 210 * s, new[] { "Room name", "Password", "Port" }, hostForm, new[] { false, true, false }, "Open the room", "Back");
+        if (netMsg != "") Text(netMsg, x, 520 * s, 20 * s, Rose);
+        if (c == 1 || IsKeyPressed(KeyboardKey.Escape)) { netMsg = ""; Go(Screen.Online); return; }
+        if (c != 0) return;
+        string room = hostForm[0].Trim(), pw = hostForm[1];
+        if (room.Length == 0) { netMsg = "Give the room a name"; return; }
+        if (pw.Length < 8) { netMsg = "Use a password of at least 8 characters"; return; }
+        if (!int.TryParse(hostForm[2], out int port) || port is < 1024 or > 65535) { netMsg = "The port should be a number from 1024 to 65535 (27015 is usual)"; return; }
+        try { host = new HostSession(room, pw, port); }
+        catch (Exception e) { netMsg = $"Couldn't open port {port}: {e.Message}"; return; }
+        save.NetRoom = room; save.NetPort = port; Save(); hostForm[1] = "";
+        players = 1; local = new[] { 0 }; netMsg = ""; Go(Screen.Lobby);
+    }
+
+    void JoinForm(float W, float H, float s)
+    {
+        DrawRectangle(0, 0, (int)W, (int)H, Fade(Ink, .82f)); float x = W / 2 - 400 * s;
+        Text("JOIN A GAME", x, 60 * s, 50 * s, Gold);
+        Text("Paste the host's join link (lint://...) or type their address, then the room name and", x, 130 * s, 20 * s, Paper);
+        Text("password they gave you. Ctrl+V pastes.", x, 156 * s, 20 * s, Paper);
+        // A pasted join link fills in the room as well.
+        if (Net.ParseLink(joinForm[0], out var la, out var lp, out var lr)) { joinForm[0] = lp == SecureLink.Port ? la : $"{(la.Contains(':') ? $"[{la}]" : la)}:{lp}"; if (lr != "") joinForm[1] = lr; }
+        bool busy = joining != null;
+        int c = Form(x, 210 * s, new[] { "Host address", "Room name", "Password" }, joinForm, new[] { false, false, true }, busy ? "Connecting..." : "Join", "Back");
+        if (netMsg != "") Text(netMsg, x, 520 * s, 20 * s, Rose);
+        if (c == 1 || IsKeyPressed(KeyboardKey.Escape)) { joining = null; netMsg = ""; Go(Screen.Online); return; }
+        if (c != 0 || busy) return;
+        if (!Net.SplitHost(joinForm[0], out var addr, out int port)) { netMsg = "Type the host's address, like 192.168.1.20 or 192.168.1.20:27015"; return; }
+        string room = joinForm[1].Trim(), pw = joinForm[2];
+        if (room.Length == 0 || pw.Length == 0) { netMsg = "Fill in the room name and password"; return; }
+        save.NetAddress = joinForm[0].Trim(); save.NetRoom = room; Save(); netMsg = ""; joinAddress = addr;
+        joining = Task.Run(() => SecureLink.Connect(addr, port, room, pw));
+    }
+
+    void Lobby(float W, float H, float s)
+    {
+        DrawRectangle(0, 0, (int)W, (int)H, Fade(Ink, .82f)); float x = W / 2 - 420 * s;
+        if (guest != null)
+        {
+            Text("JOINED", x, 60 * s, 50 * s, Gold);
+            Text($"Connected securely to {guest.Address}.", x, 130 * s, 20 * s, Paper);
+            Text(guest.InLobby > 0 ? $"{guest.InLobby} of {World.MaxPlayers} players in the room. You're player {guest.You + 1}." : "Waiting for the room...", x, 158 * s, 20 * s, Paper);
+            Text("Waiting for the host to start the night...", x, 200 * s, 20 * s, Dim);
+            if (Menu(x, 260 * s, "Leave") == 0 || IsKeyPressed(KeyboardKey.Escape)) LeaveOnline();
+            return;
+        }
+        if (host == null) { Go(Screen.Online); return; }
+        var ips = NetHost.LocalAddresses(); string addr = ips.FirstOrDefault() ?? "your-address";
+        Text($"ROOM: {host.Net.Room}", x, 50 * s, 46 * s, Gold);
+        Text($"{host.Players} of {World.MaxPlayers} players in: you (player 1){string.Concat(Enumerable.Range(2, host.Guests).Select(i => $", player {i}"))}", x, 112 * s, 20 * s, Paper);
+        Text($"Same network: join at {(ips.Count > 0 ? string.Join(" or ", ips.Select(i => port(i))) : "this PC's address")}", x, 150 * s, 20 * s, Paper);
+        Text($"Join link: {Net.Link(addr, host.Net.Port, host.Net.Room)}   (send the password separately)", x, 178 * s, 20 * s, Mint);
+        Text($"Over the internet: forward TCP port {host.Net.Port} on your router to this PC and give friends", x, 216 * s, 20 * s, Dim);
+        Text("your public address instead (your router's status page shows it).", x, 242 * s, 20 * s, Dim);
+        int c = Menu(x, 290 * s, $"Start night {save.Night}", $"Start the museum heist (night {MuseumNight} difficulty)", "Copy the join link", "Close the room");
+        if (netMsg != "") Text(netMsg, x, 500 * s, 20 * s, Mint);
+        if (c == 0 || c == 1) { museum = c == 1; netMsg = ""; StartNight(); }
+        else if (c == 2) { SetClipboardText(Net.Link(addr, host.Net.Port, host.Net.Room)); netMsg = "Join link copied. Paste it to your friends, and tell them the password another way."; }
+        else if (c == 3 || IsKeyPressed(KeyboardKey.Escape)) LeaveOnline();
+        string port(string ip) => host.Net.Port == SecureLink.Port ? ip : $"{ip}:{host.Net.Port}";
+    }
+
+    /// <summary>A little form: text fields (secret ones show stars) and buttons under them. Up, Down or Tab move between
+    /// rows, typing fills the selected field, Ctrl+V pastes, and Enter or a click presses a button (returns its index).</summary>
+    int Form(float x, float y, string[] labels, string[] values, bool[] secret, params string[] buttons)
+    {
+        float s = S; int rows = labels.Length + buttons.Length, hit = -1;
+        bool shift = IsKeyDown(KeyboardKey.LeftShift) || IsKeyDown(KeyboardKey.RightShift), ctrl = IsKeyDown(KeyboardKey.LeftControl) || IsKeyDown(KeyboardKey.RightControl);
+        int d = (IsKeyPressed(KeyboardKey.Down) || (IsKeyPressed(KeyboardKey.Tab) && !shift) ? 1 : 0) - (IsKeyPressed(KeyboardKey.Up) || (IsKeyPressed(KeyboardKey.Tab) && shift) ? 1 : 0);
+        menu = (menu + d + rows) % rows;
+        if (menu < labels.Length)
+        {
+            ref string v = ref values[menu];
+            for (int ch = GetCharPressed(); ch > 0; ch = GetCharPressed()) if (ch >= 32 && ch < 127 && v.Length < 80) v += (char)ch;
+            if ((IsKeyPressed(KeyboardKey.Backspace) || IsKeyPressedRepeat(KeyboardKey.Backspace)) && v.Length > 0) v = v[..^1];
+            if (ctrl && IsKeyPressed(KeyboardKey.V)) { var clip = GetClipboardText_() ?? ""; v = (v + new string(clip.Where(ch => ch >= 32 && ch < 127).ToArray())).Trim(); if (v.Length > 200) v = v[..200]; }
+            if (IsKeyPressed(KeyboardKey.Enter)) menu++;
+        }
+        else if (IsKeyPressed(KeyboardKey.Enter)) hit = menu - labels.Length;
+        else while (GetCharPressed() > 0) { }
+        float yy = y;
+        for (int i = 0; i < rows; i++)
+        {
+            bool field = i < labels.Length; var r = field ? new Rectangle(x + 220 * s, yy - 6 * s, 580 * s, 38 * s) : new Rectangle(x - 12 * s, yy - 8 * s, 440 * s, 42 * s);
+            bool over = CheckCollisionPointRec(GetMousePosition(), field ? new Rectangle(x, r.Y, r.X + r.Width - x, r.Height) : r);
+            if (over && IsMouseButtonPressed(MouseButton.Left)) { menu = i; if (!field) hit = i - labels.Length; }
+            if (field)
+            {
+                Text(labels[i], x, yy + 3 * s, 20 * s, menu == i ? Gold : Dim);
+                DrawRectangleRounded(r, .3f, 6, Fade(Paper, .1f)); if (menu == i) DrawRectangleRoundedLinesEx(r, .3f, 6, 2 * s, Gold);
+                string shown = secret[i] ? new string('*', values[i].Length) : values[i];
+                while (shown.Length > 0 && MeasureTextEx(GetFontDefault(), shown, 20 * s, 2 * s).X > r.Width - 30 * s) shown = shown[1..];
+                Text(shown + (menu == i && time % 1 < .55f ? "_" : ""), r.X + 12 * s, yy + 3 * s, 20 * s, Paper);
+                yy += 52 * s;
+            }
+            else
+            {
+                if (i == labels.Length) yy += 16 * s;
+                string b = buttons[i - labels.Length];
+                if (menu == i) { DrawRectangleRounded(r, .4f, 6, Gold); DrawTextEx(GetFontDefault(), b, new(x, yy + 3 * s), 20 * s, 2 * s, Ink); } else Text(b, x, yy + 3 * s, 20 * s, Paper);
+                yy += 48 * s;
+            }
+        }
+        return hit;
     }
 
     void Shared(float W)
@@ -287,15 +526,18 @@ public class Game
         Vector2 Proj(Vector3 v) => GetWorldToScreenEx(v, e.Cam, vw, (int)H) + new Vector2(r.X, 0);
         bool Front(Vector3 v) => Vector3.Dot(v - e.Cam.Position, e.Cam.Target - e.Cam.Position) > .5f;
 
-        // Vent marker, pinned to the screen edge when it is out of view.
-        var vent = world.Level.Vent + new Vector3(0, 1.6f, 0); float vd = Vector3.Distance(p.Pos, vent);
-        if (vd > 5)
+        // Markers pinned to the screen edge when out of view: ways in while outside, the vent once inside.
+        void Marker(Vector3 m, string label, Color c)
         {
             var f3 = Vector3.Normalize(e.Cam.Target - e.Cam.Position); var rt = Vector3.Normalize(Vector3.Cross(f3, Vector3.UnitY)); Vector2 at;
-            if (Front(vent)) at = Proj(vent); else at = new(r.X + (Vector3.Dot(vent - e.Cam.Position, rt) > 0 ? vw : 0), H * .6f);
+            if (Front(m)) at = Proj(m); else at = new(r.X + (Vector3.Dot(m - e.Cam.Position, rt) > 0 ? vw : 0), H * .6f);
             at.X = Math.Clamp(at.X, r.X + 50 * s, r.X + vw - 50 * s); at.Y = Math.Clamp(at.Y, 120 * s, H - 150 * s);
-            DrawPoly(at, 4, 9 * s, 0, Mint); Text($"VENT {vd:0}", at.X, at.Y + 12 * s, 20 * s, Mint, .5f);
+            DrawPoly(at, 4, 9 * s, 0, c); Text($"{label} {Vector3.Distance(p.Pos, m):0}", at.X, at.Y + 12 * s, 20 * s, c, .5f);
         }
+        var vent = world.Level.Vent + new Vector3(0, 1.6f, 0);
+        if (world.Level.Inside(p.Pos)) { if (world.VentFound && Vector3.Distance(p.Pos, vent) > 5) Marker(vent, "VENT", Mint); }
+        else foreach (var (pos, name) in world.Level.Entries) if (Vector3.Distance(p.Pos, pos) > 2.5f) Marker(pos, name, Gold);
+        var here = world.Level.RoomAt(p.Pos); if (here != null) e.Room = here.Name; else if (!world.Level.Inside(p.Pos)) e.Room = world.Level.OutsideName(p.Pos);
         foreach (var v in world.Vacuums)
         {
             var a = v.Pos + new Vector3(0, 2.1f, 0); if (!Front(a) || Vector3.Distance(a, e.Cam.Position) > 34) continue; var q = Proj(a);
@@ -304,33 +546,68 @@ public class Game
             else if (v.State != Vacuum.Mode.Patrol) Text("?", q.X, q.Y - 10 * s, 40 * s, Gold, .5f);
             if (v.Alert > .02f && v.State != Vacuum.Mode.Chase) { DrawRectangleRec(new Rectangle(q.X - 30 * s, q.Y + 32 * s, 60 * s, 7 * s), Ink); DrawRectangleRec(new Rectangle(q.X - 30 * s, q.Y + 32 * s, 60 * s * v.Alert, 7 * s), Rose); }
         }
+        foreach (var h in world.Humans)
+        {
+            var a = h.Pos + new Vector3(0, 9.2f, 0); if (!Front(a) || Vector3.Distance(a, e.Cam.Position) > 44) continue; var q = Proj(a);
+            if (h.State is Human.Mode.Chase or Human.Mode.Swing) Text("!", q.X, q.Y - 20 * s, 50 * s, Rose, .5f);
+            else if (h.State is Human.Mode.Investigate or Human.Mode.Search) Text("?", q.X, q.Y - 10 * s, 40 * s, Gold, .5f);
+            if (h.Alert > .02f && h.State is not (Human.Mode.Chase or Human.Mode.Swing)) { DrawRectangleRec(new Rectangle(q.X - 30 * s, q.Y + 32 * s, 60 * s, 7 * s), Ink); DrawRectangleRec(new Rectangle(q.X - 30 * s, q.Y + 32 * s, 60 * s * h.Alert, 7 * s), Rose); }
+        }
+        foreach (var c in world.Cats)
+        {
+            var a = c.Pos + new Vector3(0, 3.2f + c.Ground, 0); if (!Front(a) || Vector3.Distance(a, e.Cam.Position) > 34) continue; var q = Proj(a);
+            if (c.State is Cat.Mode.Chase or Cat.Mode.Pounce or Cat.Mode.Watch) Text("!", q.X, q.Y - 20 * s, 50 * s, Rose, .5f);
+            else if (c.State is Cat.Mode.Stalk or Cat.Mode.Search) Text("?", q.X, q.Y - 10 * s, 40 * s, Gold, .5f);
+            else if (c.Bored) Text("~", q.X, q.Y - 10 * s, 36 * s, new Color(140, 200, 255, 255), .5f);
+            if (c.Alert > .02f && c.State is not (Cat.Mode.Chase or Cat.Mode.Pounce or Cat.Mode.Watch)) { DrawRectangleRec(new Rectangle(q.X - 30 * s, q.Y + 32 * s, 60 * s, 7 * s), Ink); DrawRectangleRec(new Rectangle(q.X - 30 * s, q.Y + 32 * s, 60 * s * c.Alert, 7 * s), Rose); }
+        }
         foreach (var d in world.Dusters) if (d.Alert > .02f && Front(d.Pos)) { var q = Proj(d.Pos + new Vector3(0, 2, 0)); Text(d.Swoop > 0 ? "!" : "?", q.X, q.Y, 40 * s, d.Swoop > 0 ? Rose : Gold, .5f); }
         // Being watched from off screen still matters.
-        float hot = world.Vacuums.Where(v => v.Stun <= 0).Select(v => v.State == Vacuum.Mode.Chase ? 1 : v.Alert * .6f).DefaultIfEmpty(0).Max();
+        float hot = world.Vacuums.Where(v => v.Stun <= 0).Select(v => v.State == Vacuum.Mode.Chase ? 1 : v.Alert * .6f)
+            .Concat(world.Humans.Select(h => h.State is Human.Mode.Chase or Human.Mode.Swing ? 1 : h.Alert * .6f))
+            .Concat(world.Cats.Select(c => c.State is Cat.Mode.Chase or Cat.Mode.Pounce ? 1 : c.Alert * .6f)).DefaultIfEmpty(0).Max();
         if (hot > .05f) { int g = (int)(70 * s); var c = Fade(Rose, hot * (.35f + .12f * MathF.Sin(time * 9))); DrawRectangleGradientH((int)r.X, 0, g, (int)H, c, Fade(Rose, 0)); DrawRectangleGradientH((int)r.X + vw - g, 0, g, (int)H, Fade(Rose, 0), c); }
 
         if (p.Target != null && p.Active)
         {
             var q = Proj(p.Target.Pos + new Vector3(0, 1.5f, 0)); bool wd = p.Target.Def == world.Wanted, fits = p.Weight + p.Target.Def.Weight <= world.Capacity; string n = $"{p.Target.Def.Name}  ${p.Target.Value(world.Wanted)}";
-            string sub = fits ? $"{(i == 0 ? "E" : "Enter")} to grab, weight {p.Target.Def.Weight}{(p.Target.Def.Fragile ? ", fragile" : "")}" : "Too heavy right now";
+            string sub = fits ? $"{(Slot(i) == 0 ? "E" : "Enter")} to grab, weight {p.Target.Def.Weight}{(p.Target.Def.Fragile ? ", fragile" : "")}" : "Too heavy right now";
             float w = MathF.Max(MeasureTextEx(GetFontDefault(), n, 20 * s, 2 * s).X, MeasureTextEx(GetFontDefault(), sub, 20 * s, 2 * s).X) + 28 * s;
             q.X = Math.Clamp(q.X, r.X + w / 2 + 8, r.X + vw - w / 2 - 8); q.Y = MathF.Max(q.Y, 160 * s);
             Panel(q.X - w / 2, q.Y - 54 * s, w, 58 * s, .85f); Text(n, q.X, q.Y - 47 * s, 20 * s, wd ? Gold : Paper, .5f); Text(sub, q.X, q.Y - 22 * s, 20 * s, fits ? Dim : Rose, .5f);
         }
 
-        float x = r.X + 18 * s, y = H - 104 * s; Panel(x, y, 300 * s, 86 * s);
-        Text($"Load {p.Weight}/{world.Capacity}", x + 14 * s, y + 11 * s, 20 * s, p.Weight >= world.Capacity ? Rose : Paper); Text($"${p.Held.Sum(l => l.Value(world.Wanted))}", x + 286 * s, y + 11 * s, 20 * s, Gold, 1);
+        // Crosshair: gold when there's something to grab.
+        if (p.Active) { var c = new Vector2(r.X + vw / 2, H / 2); var col = p.Target != null ? Gold : Fade(Paper, .7f); DrawCircleV(c, 5.5f * s, Fade(Ink, .55f)); DrawCircleV(c, 3.8f * s, col); }
+        float x = r.X + 18 * s, y = H - 128 * s; Text(e.Room, x + 4 * s, y - 28 * s, 20 * s, Dim); Panel(x, y, 300 * s, 110 * s);
+        Text($"Load {p.Weight}/{world.Capacity}", x + 14 * s, y + 11 * s, 20 * s, p.Weight >= world.Capacity || !p.CanClimb ? Rose : p.Heavy(world) ? Gold : Paper);
+        // Load warnings sit above the room name.
+        string warn = (p.Heavy(world) ? "SLOWED" : "") + (p.Heavy(world) && !p.CanClimb ? "  " : "") + (p.CanClimb ? "" : "CAN'T CLIMB");
+        if (warn != "") Text(warn, x + 4 * s, y - 54 * s, 20 * s, p.CanClimb ? Gold : Rose); Text($"${p.Held.Sum(l => l.Value(world.Wanted))}", x + 286 * s, y + 11 * s, 20 * s, Gold, 1);
         for (int k = 0; k < world.Capacity; k++) { float cw = 272 * s / world.Capacity; DrawRectangleRec(new Rectangle(x + 14 * s + k * cw, y + 36 * s, cw - 3 * s, 12 * s), k < p.Weight ? Gold : new Color(80, 72, 104, 255)); }
-        Text("Static", x + 14 * s, y + 57 * s, 20 * s, Dim); DrawRectangleRec(new Rectangle(x + 96 * s, y + 61 * s, 190 * s, 10 * s), new Color(80, 72, 104, 255));
-        DrawRectangleRec(new Rectangle(x + 96 * s, y + 61 * s, 190 * s * MathF.Max(0, p.Stamina), 10 * s), p.Stamina < .3f ? Rose : new Color(130, 200, 255, 255));
+        // Static (for climbing) only charges as you run along the ground; stamina (for running) refills by itself.
+        var track = new Color(80, 72, 104, 255);
+        Text("Static", x + 14 * s, y + 57 * s, 20 * s, Dim); DrawRectangleRec(new Rectangle(x + 96 * s, y + 61 * s, 190 * s, 10 * s), track);
+        var zap = !p.CanClimb ? new Color(110, 100, 130, 255) : p.Static < .3f ? Rose : new Color(130, 200, 255, 255);
+        if (p.Sprinting && p.Grounded && p.Static < 1 && (int)(GetTime() * 12) % 2 == 0) zap = new Color(220, 240, 255, 255); // crackles while charging
+        DrawRectangleRec(new Rectangle(x + 96 * s, y + 61 * s, 190 * s * Math.Clamp(p.Static, 0, 1), 10 * s), zap);
+        Text("Stamina", x + 14 * s, y + 81 * s, 20 * s, Dim); DrawRectangleRec(new Rectangle(x + 96 * s, y + 85 * s, 190 * s, 10 * s), track);
+        DrawRectangleRec(new Rectangle(x + 96 * s, y + 85 * s, 190 * s * Math.Clamp(p.Stamina, 0, 1), 10 * s), p.Winded ? Rose : new Color(140, 230, 160, 255));
         float rx = r.X + vw - 18 * s; Text($"Lives {world.Lives}", rx, H - 72 * s, 20 * s, world.Lives <= 1 ? Rose : Paper, 1); Text($"Wanted: {world.Wanted.Name}", rx, H - 44 * s, 20 * s, Gold, 1);
+        if (!world.VentFound && world.Level.Inside(p.Pos)) Text("Vent: not found yet", rx, H - 100 * s, 20 * s, Dim, 1);
+        // How much the person on duty has noticed is gone.
+        foreach (var h in world.Humans) if (h.Suspicion > 0)
+        {
+            string cap = h.Guard ? "Guard" : "Maid";
+            Text(h.Alarms > 0 ? $"{cap}: {h.Alarms}x ALARM, {h.Suspicion}/{h.NextAlarm} missing" : $"{cap}: suspicious ({h.Suspicion}/{h.NextAlarm} missing)", rx, H - (world.VentFound || !world.Level.Inside(p.Pos) ? 100 : 128) * s, 20 * s, h.Alarms > 0 ? Rose : Gold, 1);
+        }
 
         if (world.InVent(p) && world.Banked >= world.Quota && p.Active)
         {
-            Text(world.LeaveHold > 0 ? "Leaving..." : players > 1 ? "Everyone on the vent, then hold grab to leave" : "Hold E to leave", r.X + vw / 2, H * .7f, 20 * s, Mint, .5f);
+            Text(world.LeaveHold > 0 ? "Leaving..." : world.Players.Count > 1 ? "Everyone on the vent, then hold grab to leave" : "Hold E to leave", r.X + vw / 2, H * .7f, 20 * s, Mint, .5f);
             DrawRectangleRec(new Rectangle(r.X + vw / 2 - 100 * s, H * .7f + 28 * s, 200 * s * Math.Clamp(world.LeaveHold / .9f, 0, 1), 8 * s), Mint);
         }
-        if (!p.Active) Text(p.Out ? "Out for the night" : "Hoovered up!", r.X + vw / 2, H * .42f, 40 * s, Rose, .5f);
+        if (!p.Active) Text(p.Out ? "Out for the night" : p.CaughtBy, r.X + vw / 2, H * .42f, 40 * s, Rose, .5f);
         else if (e.ToastT > 0)
         {
             // Long messages wrap so they fit half a screen in co-op.
@@ -346,6 +623,27 @@ public class Game
         Directory.CreateDirectory(dir); save = new SaveData { Night = 5, Cash = 420 }; save.Up.Levels[0] = 2;
         void Snap(string n) { for (int i = 0; i < 2; i++) { BeginDrawing(); DrawAll(); EndDrawing(); } var im = LoadImageFromScreen(); ExportImage(im, Path.Combine(dir, n + ".png")); UnloadImage(im); }
         TitleCam(); time = 1; Snap("1-title"); Go(Screen.Help); Snap("2-help"); Go(Screen.Shop); Snap("3-shop");
+        // The online screens: the choice, both forms, and a lobby (hosted on this PC only).
+        Go(Screen.Online); Snap("3b-online");
+        hostForm[0] = "Attic Heist"; hostForm[1] = "dusty-bunny-42"; hostForm[2] = "27015"; Go(Screen.HostForm); Snap("3c-host");
+        joinForm[0] = "192.168.1.20"; joinForm[1] = "Attic Heist"; joinForm[2] = "dusty-bunny-42"; Go(Screen.JoinForm); menu = 2; Snap("3d-join");
+        host = new HostSession("Attic Heist", "dusty-bunny-42", 0, loopbackOnly: true); Go(Screen.Lobby); Snap("3e-lobby"); LeaveOnline(); Go(Screen.Title);
+        // This game as a guest in someone else's: the lobby, then a night streamed from a host running here alongside.
+        using (var other = new HostSession("Den", "fluffy-paws-9", 0, loopbackOnly: true))
+        {
+            guest = new ClientSession(SecureLink.Connect("127.0.0.1", other.Net.Port, "Den", "fluffy-paws-9"), "127.0.0.1");
+            for (int i = 0; i < 100 && other.Guests < 1; i++) Thread.Sleep(20);
+            other.Lobby(); Go(Screen.Lobby); for (int i = 0; i < 10; i++) { Thread.Sleep(10); NetIdle(); } Snap("3f-guest-lobby");
+            var hw = other.Begin(9, 3, false, new Upgrades()); var hp = new PlayerInput[World.MaxPlayers];
+            for (int i = 0; i < 20 && screen != Screen.Play; i++) { Thread.Sleep(20); NetIdle(); }
+            for (int f = 0; f < 90; f++)
+            {
+                other.Pump(hp); hp[0] = new PlayerInput { Move = new(-.3f, -1) }; hw.Update(hp, 1 / 60f); other.Send(1 / 60f); hw.Events.Clear();
+                Thread.Sleep(5); Play(1 / 60f, false);
+            }
+            eyes[local[0]].Yaw = MathF.PI; Follow(local[0], 1); Snap("3g-guest-night");
+            LeaveOnline(); Go(Screen.Title);
+        }
         StartNight(5); var p = world.Players[0]; for (int i = 0; i < 30; i++) { world.Update(new PlayerInput[1], 1 / 60f); Follow(0, .05f); } Snap("4-start");
         void Put(Vector3 at, float yaw, float pitch) { p.Pos = at; p.Vel = default; eyes[0].Yaw = yaw; eyes[0].Pitch = pitch; eyes[0].Look = at; eyes[0].Dist = 7; for (int i = 0; i < 25; i++) { p.Update(world, default, 1 / 60f); Follow(0, .05f); } }
         var big = world.Loots.OrderByDescending(l => l.Pos.Y).ToList();
@@ -355,8 +653,62 @@ public class Game
         v.Pos = cell; v.Yaw = MathF.PI / 2; v.State = Vacuum.Mode.Chase; v.Alert = 1; Put(cell + new Vector3(5, .1f, .4f), MathF.PI / 2 + .5f, .3f); p.Facing = MathF.PI / 2; eyes[0].Yaw = MathF.PI / 2; Snap("6-chase");
         v.State = Vacuum.Mode.Patrol; v.Alert = 0; Put(cell + new Vector3(-1, .1f, 5), .6f, .9f);
         eyes[0].Cam = new Camera3D(new(world.Level.W / 2, 34, world.Level.D + 14), new(world.Level.W / 2, 0, world.Level.D / 2 - 1), Vector3.UnitY, 50, CameraProjection.Perspective); Snap("7-overview");
+        Grounds("7");
+        // Chairs at a table, to check they're in proportion.
+        var seats = world.Level.Solids.Where(s => { var z = s.B.Max - s.B.Min; return MathF.Abs(z.X - Level.ChairW) < .01f && MathF.Abs(z.Z - Level.ChairW) < .01f && MathF.Abs(s.B.Max.Y - Level.ChairSeat) < .01f; }).ToList();
+        if (seats.Count > 0)
+        {
+            var ch = (seats[seats.Count / 2].B.Min + seats[seats.Count / 2].B.Max) / 2;
+            var tbl = world.Level.Solids.Where(s => MathF.Abs(s.B.Max.Y - Level.TableH) < .01f).OrderBy(s => Vector3.Distance((s.B.Min + s.B.Max) / 2, ch)).FirstOrDefault();
+            var mid = tbl != null ? ((tbl.B.Min + tbl.B.Max) / 2 + ch) / 2 : ch; mid.Y = 2.5f;
+            eyes[0].Cam = new Camera3D(mid + new Vector3(9, 6, 9), mid, Vector3.UnitY, 50, CameraProjection.Perspective); Snap("7e-table-chairs");
+        }
+        // Round the side and back: an overview from behind, then the back way in and the side window close up.
+        void Grounds(string n)
+        {
+            var lv = world.Level;
+            eyes[0].Cam = new Camera3D(new(lv.W / 2 + 20, 44, lv.MinZ - 18), new(lv.W / 2, 0, lv.HouseD / 2 - 4), Vector3.UnitY, 55, CameraProjection.Perspective); Snap(n + "b-back-overview");
+            eyes[0].Cam = new Camera3D(new(lv.BackX + 6, 3.5f, -11), new(lv.BackX, 2.5f, -1), Vector3.UnitY, 60, CameraProjection.Perspective); Snap(n + "c-back-entry");
+            eyes[0].Cam = new Camera3D(new(lv.SideAt + lv.SideOut * 9, 4.5f, lv.SideZ + 6), new(lv.SideAt, 5.5f, lv.SideZ), Vector3.UnitY, 60, CameraProjection.Perspective); Snap(n + "d-side-window");
+        }
         players = 2; save.Night = 1; StartNight(9); for (int i = 0; i < 30; i++) { world.Update(new PlayerInput[2], 1 / 60f); Follow(0, .05f); Follow(1, .05f); } eyes[1].Yaw = 1; Follow(1, .05f); Snap("8-coop");
-        world.Banked = 300; world.Won = true; world.EndText = "Clean getaway"; players = 1; Finish(); TitleCam(); Snap("9-result");
+        // Museum night: the plaza, an overview, and a look round the galleries.
+        players = 1; save.Night = 4; museum = true; StartNight(21); museum = false; p = world.Players[0];
+        for (int i = 0; i < 30; i++) { world.Update(new PlayerInput[1], 1 / 60f); Follow(0, .05f); } Snap("10-museum-plaza");
+        eyes[0].Cam = new Camera3D(new(world.Level.W / 2, 40, world.Level.D + 16), new(world.Level.W / 2, 0, world.Level.D / 2 - 4), Vector3.UnitY, 50, CameraProjection.Perspective); Snap("11-museum-overview"); Grounds("11");
+        var hall = world.Level.EntryRoom; Put(new Vector3(world.Level.DoorX, .1f, hall.Z1 - 3), 0, .05f); Snap("12-museum-hall");
+        var deep = world.Level.Rooms.First(r => r.Row == 0); Put(deep.Centre + new Vector3(0, .1f, (deep.Z1 - deep.Z0) / 2 - 2.5f), 0, -.1f); Snap("13-museum-gallery");
+        // The people on duty, seen from bunny height: the guard here, then the maid in a house.
+        Kit(world.Cats[0], "16-museum-cat");
+        Person(world.Humans[0], "14-guard");
+        players = 1; save.Night = 4; StartNight(5); p = world.Players[0]; Person(world.Humans[0], "15-maid");
+        Kit(world.Cats[0], "17-cat");
+        // The cat close up at bunny height: strolling, sat, stalking and mid-pounce.
+        void Kit(Cat c, string name)
+        {
+            var at = world.Level.CatNearestFree(world.Level.Start + new Vector3(5, 0, -5)); c.Pos = at; c.Yaw = 0; c.Ground = 0; if (name == "17-cat") c.Coat = 0; // in the open, where it shows
+            void Pose(string n) { eyes[0].Cam = new Camera3D(at + new Vector3(4.2f, 1.6f, 2.4f), at + new Vector3(0, 1.1f, .3f), Vector3.UnitY, 55, CameraProjection.Perspective); Snap(name + n); }
+            c.State = Cat.Mode.Prowl; c.Gait = 1; c.Crouch = 0; c.Phase = .8f; Pose("-walk");
+            c.State = Cat.Mode.Sit; c.Gait = 0; Pose("-sit");
+            c.State = Cat.Mode.Stalk; c.Crouch = 1; c.Gait = .5f; Pose("-stalk");
+            c.State = Cat.Mode.Pounce; c.Crouch = 0; c.LeapDur = .55f; c.Leap = .25f; c.Pos = at + new Vector3(0, 1.4f, 0); Pose("-pounce"); c.Pos = at;
+            c.State = Cat.Mode.Sit; c.Leap = 0;
+        }
+        void Person(Human h, string name)
+        {
+            var spot = world.Level.NearestFree(h.Pos + new Vector3(0, 0, 10), true); h.State = Human.Mode.Pause; h.Timer = 99;
+            var look = h.Pos - spot; h.Yaw = MathF.Atan2(-look.X, -look.Z); float yaw = MathF.Atan2(-look.X, -look.Z); // the camera's yaw faces the other way
+            Put(spot + new Vector3(0, .1f, 0), yaw, -.3f); p.Facing = h.Yaw + MathF.PI; h.Busy = 1; Snap(name);
+            h.State = Human.Mode.Swing; h.Swing = Human.SwingTime * .6f; Snap(name + "-swing"); h.State = Human.Mode.Pause; h.Busy = 0;
+            // Side on, mid-stride at a few points through the walk cycle.
+            float face = h.Yaw; h.Yaw = face + MathF.PI / 2; h.State = Human.Mode.Patrol; h.Gait = 1; h.Speed = 3.5f;
+            for (int i = 0; i < 3; i++) { h.Phase = .3f + i * 1.05f; Snap($"{name}-walk{i}"); }
+            // Carrying a stray home, then bending to pick one up.
+            var l = world.Loots.OrderByDescending(x => x.Def.Value).First(); h.Carrying = l; l.Carrier = h; h.Phase = 1.2f; Snap($"{name}-carry");
+            h.Carrying = null; l.Carrier = null; h.Gait = 0; h.Speed = 0; h.State = Human.Mode.Stoop; h.Bend = 1; Snap($"{name}-stoop"); h.Bend = 0;
+            h.Yaw = face; h.Gait = 0; h.Speed = 0; h.Phase = 0; h.State = Human.Mode.Pause;
+        }
+        world.Banked = 300; world.Won = true; world.EndText = "Clean getaway"; players = 1; museum = false; Finish(); TitleCam(); Snap("9-result");
         CloseAudioDevice(); CloseWindow();
     }
 }

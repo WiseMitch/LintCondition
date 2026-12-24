@@ -13,7 +13,7 @@ void main(){ wp=vec3(matModel*vec4(vertexPosition,1.0)); nrm=mat3(matNormal)*ver
     const string Fs = @"#version 330
 in vec3 wp; in vec3 nrm; in vec4 col; out vec4 finalColor;
 uniform vec4 colDiffuse; uniform vec3 eye; uniform vec3 moonDir; uniform mat4 lightVP; uniform sampler2D shadowMap;
-uniform int nLamp; uniform vec4 lampPos[14]; uniform vec3 lampCol[14];
+uniform int nLamp; uniform vec4 lampPos[40]; uniform vec3 lampCol[40];
 uniform vec4 spotPos[2]; uniform vec3 spotDir[2]; uniform vec3 spotCol[2]; uniform float exposure;
 float shade(vec3 n){
   vec4 p=lightVP*vec4(wp+n*0.07,1.0); vec3 q=p.xyz/p.w*0.5+0.5;
@@ -39,7 +39,9 @@ void main(){
     const int ShadowSize = 4096;
     readonly Shader shader; Material mat; readonly RenderTexture2D shadow;
     readonly Dictionary<string, int> loc = new();
-    readonly Mesh[] fluff = new Mesh[2]; readonly Mesh[] ear = new Mesh[2]; readonly Mesh ball, foot, vac, brush, duster, rotor, cone, glint;
+    readonly Mesh[] fluff = new Mesh[2]; readonly Mesh[] ear = new Mesh[2]; readonly Mesh ball, foot, vac, brush, duster, rotor, cone, glint; Mesh plume, baton, torch, catBody, catHead, catFace, catUpper, catLower, catTail;
+    // People: [0] the maid, [1] the guard. Limbs hang from their hip or shoulder pivot so they can swing.
+    readonly Mesh[] hips = new Mesh[2], chest = new Mesh[2], thigh = new Mesh[2], shin = new Mesh[2], shoe = new Mesh[2], upper = new Mesh[2], fore = new Mesh[2];
     readonly Dictionary<LootDef, Mesh> loot = new();
     Mesh room, glass; bool hasRoom; Matrix4x4 lightVP;
     static readonly Vector3 Moon = Vector3.Normalize(new(.42f, -1f, .3f));
@@ -86,20 +88,152 @@ void main(){
         rotor = new MeshBuilder().Add(new Prim(Shape.Box, default, new(2.2f, .05f, .2f), 0xE8D8B0FF)).Add(new Prim(Shape.Box, default, new(.2f, .05f, 2.2f), 0xE8D8B0FF)).Build();
         cone = One(new Prim(Shape.Cylinder, new(0, -.5f, 0), new(1.5f, 1, 1.5f), 0xFFFFFFFF, true, taper: .02f));
         glint = new MeshBuilder().Add(new Prim(Shape.Box, default, new(.03f, .5f, .03f), 0xFFFFFFFF, true)).Add(new Prim(Shape.Box, default, new(.34f, .03f, .03f), 0xFFFFFFFF, true)).Build();
-        foreach (var d in Catalogue.All) loot[d] = new MeshBuilder().Add(d.Look).Build();
+        foreach (var d in Catalogue.All.Concat(Catalogue.Museum)) loot[d] = new MeshBuilder().Add(d.Look).Build();
+        BuildPeople();
+        BuildCat();
     }
     static Mesh One(Prim p) => new MeshBuilder().Add(p).Build();
+
+    /// <summary>The cat, modelled near-white so each coat is a tint: about 1.4 to the shoulder and 2.2 long (a big tom, at
+    /// ~20cm a unit). Parts are modelled at their joints: body about its middle, head at the neck, legs hanging from the hip
+    /// (upper and lower 0.6 each), and one tail segment reaching back 0.42 along -z.</summary>
+    void BuildCat()
+    {
+        const uint Fur = 0xF2F0EEFF, Stripe = 0xB8B4B0FF, Belly = 0xFFFFFFFF;
+        static Prim Sp(float x, float y, float z, float dx, float dy, float dz, uint c, bool glow = false, Vector3 rot = default) => new(Shape.Sphere, new(x, y, z), new(dx, dy, dz), c, glow, rot: rot);
+        catBody = new MeshBuilder().Add(new[] { Sp(0, 0, 0, 1f, .9f, 2.2f, Fur), Sp(0, .05f, .72f, 1f, 1f, 1f, Fur), Sp(0, 0, -.7f, 1.06f, 1f, 1f, Fur), Sp(0, -.22f, .1f, .8f, .5f, 1.7f, Belly) }
+            .Concat(Enumerable.Range(0, 5).Select(i => Sp(0, .35f, -.75f + i * .36f, .8f, .16f, .14f, Stripe)))).Build();
+        catHead = new MeshBuilder().Add(new[]
+        {
+            Sp(0, .2f, .3f, .9f, .8f, .8f, Fur), Sp(0, .04f, .66f, .5f, .34f, .36f, Belly), Sp(0, .45f, .28f, .5f, .12f, .4f, Stripe),
+            new(Shape.Cylinder, new(.27f, .62f, .24f), new(.32f, .42f, .16f), Fur, rot: new(0, 0, -18), taper: .08f),
+            new(Shape.Cylinder, new(-.27f, .62f, .24f), new(.32f, .42f, .16f), Fur, rot: new(0, 0, 18), taper: .08f),
+        }).Build();
+        catFace = new MeshBuilder().Add(new[]
+        {
+            Sp(.2f, .3f, .64f, .16f, .12f, .07f, 0xA8F47AFF, true), Sp(-.2f, .3f, .64f, .16f, .12f, .07f, 0xA8F47AFF, true),
+            Sp(.2f, .3f, .675f, .05f, .1f, .04f, 0x101010FF), Sp(-.2f, .3f, .675f, .05f, .1f, .04f, 0x101010FF),
+            Sp(0, .13f, .85f, .13f, .08f, .06f, 0xE89AA8FF),
+            new(Shape.Cylinder, new(.27f, .6f, .3f), new(.17f, .26f, .04f), 0xE8A0A8FF, rot: new(0, 0, -18), taper: .1f),
+            new(Shape.Cylinder, new(-.27f, .6f, .3f), new(.17f, .26f, .04f), 0xE8A0A8FF, rot: new(0, 0, 18), taper: .1f),
+        }).Build();
+        catUpper = new MeshBuilder().Add(new[] { Sp(0, 0, 0, .36f, .36f, .36f, Fur), new Prim(Shape.Cylinder, new(0, -.3f, 0), new(.3f, .6f, .3f), Fur, taper: .85f) }).Build();
+        catLower = new MeshBuilder().Add(new[] { new Prim(Shape.Cylinder, new(0, -.3f, 0), new(.22f, .6f, .22f), Fur), Sp(0, -.6f, .06f, .28f, .14f, .36f, Belly) }).Build();
+        catTail = new MeshBuilder().Add(Sp(0, 0, -.2f, .22f, .22f, .64f, Fur)).Build(); // long enough to overlap its neighbours round a curve
+    }
+    static readonly Color[] Coats = { new(236, 150, 72, 255), new(52, 52, 60, 255), new(150, 152, 162, 255), new(240, 226, 200, 255) };
+
+    /// <summary>Trots with diagonal pairs of legs, belly to the floor when stalking, stretched out in a pounce, sat up to watch
+    /// or wash, and the tail tells you which: up when strolling, low and twitching when it's hunting.</summary>
+    void Kitty(Cat c, float time)
+    {
+        var tint = Coats[c.Coat]; float g = c.Gait, ph = c.Phase, cr = c.Crouch;
+        bool sit = c.State is Cat.Mode.Sit or Cat.Mode.Groom or Cat.Mode.Watch, pounce = c.State == Cat.Mode.Pounce;
+        float t = pounce ? MathF.Min(1, c.Leap / c.LeapDur) : 0, hop = 0; // Pos already follows the leap's arc
+        float bodyY = 1.2f - .32f * cr + MathF.Abs(MathF.Sin(ph)) * .07f * g, pitch = 0;
+        if (sit) { bodyY = 1f; pitch = -.6f; }
+        if (pounce) pitch = (t - .5f) * .9f;
+        var body = Rx(pitch) * T(0, bodyY + hop + c.Ground, 0) * Ry(c.Yaw) * T(c.Pos);
+        Draw(catBody, body, tint);
+        float theta = MathF.Acos(Math.Clamp((bodyY - .1f) / 1.2f, 0, 1));
+        foreach (var (x, z, off, front) in new[] { (.3f, .8f, 0f, true), (-.3f, .8f, MathF.PI, true), (.3f, -.8f, MathF.PI, false), (-.3f, -.8f, 0f, false) })
+        {
+            float s = MathF.Sin(ph + off), swing = .6f * g * s * (1 - .5f * cr), lift = MathF.Max(0, MathF.Cos(ph + off)) * .9f * g;
+            float up = -theta - swing, low = 2 * theta + lift;
+            if (sit) { if (front) { up = .6f; low = 0; } else { up = -1.45f; low = 2.6f; } }
+            if (pounce) { up = front ? -1.15f + t * .6f : 1.1f - t * .4f; low = .25f; }
+            var u = Rx(up) * T(x, -.1f, z) * body; Draw(catUpper, u, tint);
+            Draw(catLower, Rx(low) * T(0, -.6f, 0) * u, tint);
+        }
+        // Head: level with the ground whatever the body's doing, looking up at a bunny out of reach, down when washing.
+        float hp = -pitch + (cr * .1f), hy = Math.Clamp(c.Turn * .15f, -.5f, .5f);
+        if (c.State == Cat.Mode.Watch) hp -= .7f;
+        if (c.State == Cat.Mode.Groom) { hp += .7f + MathF.Sin(time * 7) * .2f; hy = .5f; }
+        if (c.State == Cat.Mode.Sit) hy = MathF.Sin(time * .7f + c.Coat) * .5f;
+        var head = Rx(hp) * Ry(hy) * T(0, .3f - .1f * cr, 1.05f) * body;
+        Draw(catHead, head, tint); Draw(catFace, head);
+        // Tail, six segments.
+        var seg = T(0, .3f, -1.08f) * body;
+        for (int k = 0; k < 6; k++)
+        {
+            float a, b;
+            if (sit) { a = k == 0 ? -1.2f + .6f : .05f; b = .42f; }
+            else if (pounce) { a = k == 0 ? .2f : 0; b = 0; }
+            else if (cr > .5f || c.State == Cat.Mode.Chase) { a = k == 0 ? -.05f : 0; b = MathF.Sin(time * 9 + k) * .22f * k / 6f; }
+            else { a = k == 0 ? 1f : (k < 3 ? .05f : -.18f); b = MathF.Sin(time * 2.2f + k * .6f) * .14f; }
+            seg = Rx(a) * Ry(b) * (k == 0 ? seg : T(0, 0, -.4f) * seg);
+            Draw(catTail, S(1 - k * .08f) * seg, tint);
+        }
+    }
+
+    /// <summary>Modelled about 10 units tall and drawn at 0.78 scale, so a person stands about 8 units: roughly 1.75m
+    /// against a 75cm table.</summary>
+    void BuildPeople()
+    {
+        const uint Skin = 0xE8B898FF, Skin2 = 0xC08A68FF;
+        static Prim Cy(float x, float y, float z, float d, float h, uint c, float taper = 1, float dz = 0) => new(Shape.Cylinder, new(x, y, z), new(d, h, dz == 0 ? d : dz), c, taper: taper);
+        static Prim Sp(float x, float y, float z, float dx, float dy, float dz, uint c, bool glow = false) => new(Shape.Sphere, new(x, y, z), new(dx, dy, dz), c, glow);
+        static Prim Bx(float x, float y, float z, float dx, float dy, float dz, uint c, bool glow = false) => new(Shape.Box, new(x, y, z), new(dx, dy, dz), c, glow);
+        // The maid: black dress, white apron and cap, hair in a bun.
+        const uint Dress = 0x26242EFF, Apron = 0xEEEAE2FF, Hair = 0x5A3A24FF;
+        // Body parts are modelled in place (feet on the floor); the renderer pivots them at the hip (y 4.45) and waist (y 5.6).
+        // Limbs hang from their joint: thigh and shin 2.1 long, upper arm 1.5, forearm to the hand 1.55.
+        hips[0] = new MeshBuilder().Add(new[] { Cy(0, 4.6f, 0, 3f, 2.6f, Dress, .58f), new(Shape.Box, new(0, 4.5f, 1.02f), new(1.5f, 2.3f, .12f), Apron, rot: new(-13, 0, 0)), Bx(0, 5.85f, 0, 2.05f, .3f, 1.55f, Apron) }).Build();
+        chest[0] = new MeshBuilder().Add(new[]
+        {
+            Cy(0, 6.95f, 0, 1.9f, 2.3f, Dress, .86f, 1.4f), Bx(0, 6.8f, .72f, .95f, 1.3f, .1f, Apron),
+            Cy(0, 8.2f, 0, .62f, .5f, Skin),
+            new(Shape.Torus, new(0, 8.25f, 0), new(1f, .16f, .8f), Apron),
+            Sp(0, 9.1f, 0, 1.36f, 1.5f, 1.36f, Skin), Sp(0, 9.4f, -.12f, 1.44f, 1.1f, 1.4f, Hair), Sp(0, 9.4f, -.72f, .72f, .72f, .72f, Hair),
+            Bx(0, 9.98f, .12f, 1.2f, .2f, .42f, Apron), Sp(-.25f, 9.18f, .62f, .14f, .17f, .08f, 0x241A1AFF), Sp(.25f, 9.18f, .62f, .14f, .17f, .08f, 0x241A1AFF),
+            Sp(0, 8.92f, .66f, .14f, .12f, .12f, 0xD08070FF),
+        }).Build();
+        const uint Stocking = 0x2E2A32FF;
+        thigh[0] = new MeshBuilder().Add(new[] { Cy(0, -1.05f, 0, .58f, 2.1f, Stocking, .88f) }).Build();
+        shin[0] = new MeshBuilder().Add(new[] { Sp(0, 0, 0, .52f, .52f, .52f, Stocking), Cy(0, -1.05f, 0, .5f, 2.1f, Stocking, .72f) }).Build();
+        shoe[0] = new MeshBuilder().Add(new[] { Bx(0, -.15f, .22f, .56f, .3f, 1f, 0x151318FF), Sp(0, -.06f, 0, .4f, .3f, .4f, Stocking) }).Build();
+        upper[0] = new MeshBuilder().Add(new[] { Sp(0, 0, 0, .66f, .66f, .66f, Dress), Cy(0, -.75f, 0, .62f, 1.5f, Dress, .92f) }).Build();
+        fore[0] = new MeshBuilder().Add(new[] { Sp(0, 0, 0, .56f, .56f, .56f, Dress), Cy(0, -.18f, 0, .58f, .36f, Dress), Cy(0, -.38f, 0, .62f, .12f, Apron), Cy(0, -.95f, 0, .42f, 1.1f, Skin, .85f), Sp(0, -1.55f, .05f, .46f, .5f, .4f, Skin) }).Build();
+        // The guard: navy uniform, peaked cap, belt and badge.
+        const uint Navy = 0x2C3650FF, Shirt = 0x4A5C80FF, Dark = 0x17181CFF, Gold = 0xE2B34CFF;
+        hips[1] = new MeshBuilder().Add(new[] { Cy(0, 4.85f, 0, 2f, 1.1f, Navy, .96f, 1.5f), Bx(0, 5.45f, 0, 2.1f, .34f, 1.6f, Dark), Bx(0, 5.45f, .8f, .4f, .3f, .06f, Gold) }).Build();
+        chest[1] = new MeshBuilder().Add(new[]
+        {
+            Cy(0, 7f, 0, 2.15f, 2.9f, Shirt, .9f, 1.5f), Bx(0, 7.2f, .7f, .18f, 1.6f, .1f, Dark), Sp(-.55f, 7.75f, .68f, .3f, .36f, .1f, Gold),
+            Bx(-.7f, 8.35f, 0, .55f, .14f, 1.1f, Navy), Bx(.7f, 8.35f, 0, .55f, .14f, 1.1f, Navy), Cy(0, 8.45f, 0, .66f, .5f, Skin2),
+            Sp(0, 9.2f, 0, 1.3f, 1.45f, 1.3f, Skin2), Cy(0, 9.95f, 0, 1.42f, .5f, Navy, 1.12f), Bx(0, 9.76f, .7f, 1.1f, .1f, .55f, Dark),
+            Bx(0, 10.02f, .75f, .26f, .26f, .06f, Gold), Sp(-.24f, 9.25f, .6f, .14f, .16f, .08f, 0x1A1418FF), Sp(.24f, 9.25f, .6f, .14f, .16f, .08f, 0x1A1418FF),
+            Bx(0, 8.86f, .6f, .5f, .1f, .12f, 0x3A2A22FF),
+        }).Build();
+        thigh[1] = new MeshBuilder().Add(new[] { Cy(0, -1.05f, 0, .76f, 2.1f, Navy, .9f) }).Build();
+        shin[1] = new MeshBuilder().Add(new[] { Sp(0, 0, 0, .68f, .68f, .68f, Navy), Cy(0, -1.05f, 0, .66f, 2.1f, Navy, .9f) }).Build();
+        shoe[1] = new MeshBuilder().Add(new[] { Bx(0, -.15f, .24f, .64f, .34f, 1.1f, Dark), Sp(0, -.05f, 0, .5f, .34f, .5f, Navy) }).Build();
+        upper[1] = new MeshBuilder().Add(new[] { Sp(0, 0, 0, .68f, .68f, .68f, Shirt), Cy(0, -.75f, 0, .64f, 1.5f, Shirt, .94f) }).Build();
+        fore[1] = new MeshBuilder().Add(new[] { Sp(0, 0, 0, .6f, .6f, .6f, Shirt), Cy(0, -.65f, 0, .58f, 1.3f, Shirt, .88f), Sp(0, -1.55f, .05f, .48f, .52f, .42f, Skin2) }).Build();
+        // Tools, all held with the grip at the origin and pointing along +y.
+        plume = new MeshBuilder().Fluff(.62f, 180, 0xC8C0D0FF, 0xFFF8F0FF, 11).Build();
+        baton = new MeshBuilder().Add(new[] { Cy(0, .9f, 0, .26f, 2.6f, Dark), Cy(0, -.3f, 0, .3f, .4f, 0x303238FF), Bx(.25f, .5f, 0, .5f, .14f, .14f, Dark) }).Build();
+        torch = new MeshBuilder().Add(new[] { Cy(0, .4f, 0, .3f, 1.1f, 0x3A3E46FF), Cy(0, 1f, 0, .44f, .3f, 0x3A3E46FF, 1.1f), new(Shape.Cylinder, new(0, 1.17f, 0), new(.38f, .04f, .38f), 0xFFF2C0FF, true) }).Build();
+    }
     int U(string n) => loc.TryGetValue(n, out int l) ? l : loc[n] = GetShaderLocation(shader, n);
 
     public void SetLevel(Level l)
     {
         if (hasRoom) { UnloadMesh(room); UnloadMesh(glass); }
         room = new MeshBuilder().Add(l.Prims.Where(p => !p.Glass)).Build(); glass = new MeshBuilder().Add(l.Prims.Where(p => p.Glass)).Add(new Prim(Shape.Box, new(0, -50, 0), Vector3.One, 0)).Build();
-        hasRoom = true; puffs.Clear();
-        int n = Math.Min(14, l.Lamps.Count);
-        SetShaderValue(shader, U("nLamp"), n, ShaderUniformDataType.Int);
-        SetShaderValueV(shader, U("lampPos"), l.Lamps.Take(n).Select(x => new Vector4(x.Pos, x.Radius)).ToArray(), ShaderUniformDataType.Vec4, n);
-        SetShaderValueV(shader, U("lampCol"), l.Lamps.Take(n).Select(x => x.Color).ToArray(), ShaderUniformDataType.Vec3, n);
+        hasRoom = true; puffs.Clear(); lamps = l.Lamps.ToArray();
+    }
+    Lamp[] lamps = Array.Empty<Lamp>();
+    const int MaxLamps = 40;
+
+    /// <summary>The house has more lamps than the shader takes, so each view gets the ones nearest its camera.</summary>
+    void PickLamps(Vector3 eye)
+    {
+        var near = lamps.OrderBy(x => Vector3.Distance(x.Pos, eye) - x.Radius).Take(MaxLamps).ToArray();
+        SetShaderValue(shader, U("nLamp"), near.Length, ShaderUniformDataType.Int);
+        if (near.Length == 0) return;
+        SetShaderValueV(shader, U("lampPos"), near.Select(x => new Vector4(x.Pos, x.Radius)).ToArray(), ShaderUniformDataType.Vec4, near.Length);
+        SetShaderValueV(shader, U("lampCol"), near.Select(x => x.Color).ToArray(), ShaderUniformDataType.Vec3, near.Length);
     }
 
     public void Burst(Vector3 p, int n, Color c, float power = 3)
@@ -132,7 +266,8 @@ void main(){
     /// <summary>Renders the moonlight depth map. Call once per frame, before any view.</summary>
     public void Shadows(World w, float time)
     {
-        var mid = new Vector3(w.Level.W / 2, 3, w.Level.D / 2); float size = MathF.Sqrt(w.Level.W * w.Level.W + w.Level.D * w.Level.D) + 6;
+        var lv = w.Level; float ew = lv.MaxX - lv.MinX, ed = lv.D - lv.MinZ;
+        var mid = new Vector3((lv.MinX + lv.MaxX) / 2, 3, (lv.MinZ + lv.D) / 2); float size = MathF.Sqrt(ew * ew + ed * ed) + 6;
         var cam = new Camera3D(mid - Moon * 60, mid, Vector3.UnitZ, size, CameraProjection.Orthographic);
         BeginTextureMode(shadow); ClearBackground(Color.White); BeginMode3D(cam);
         lightVP = Raymath.MatrixMultiply(Rlgl.GetMatrixModelview(), Rlgl.GetMatrixProjection());
@@ -152,22 +287,25 @@ void main(){
         SetShaderValue(shader, U("moonDir"), Moon, ShaderUniformDataType.Vec3);
         SetShaderValue(shader, U("exposure"), 1.35f, ShaderUniformDataType.Float);
         SetShaderValueMatrix(shader, U("lightVP"), lightVP);
+        PickLamps(cam.Position);
+        // Only two vacuum headlights fit in the shader: light the nearest awake ones.
         var sp = new Vector4[2]; var sd = new Vector3[2]; var sc = new Vector3[2];
-        for (int i = 0; i < Math.Min(2, w.Vacuums.Count); i++)
-        {
-            var v = w.Vacuums[i]; if (v.Stun > 0) continue;
-            sp[i] = new(v.Eye, Vacuum.Range + 2); sd[i] = v.Fwd; var c = Mood(v); sc[i] = new Vector3(c.R, c.G, c.B) / 255f * 2.2f;
-        }
+        // The guard's torch competes for the same two slots.
+        var lights = w.Vacuums.Where(v => v.Stun <= 0).Select(v => { var c = Mood(v); return (P: v.Eye, D: v.Fwd, R: Vacuum.Range + 2, C: new Vector3(c.R, c.G, c.B) / 255f * 2.2f); })
+            .Concat(w.Humans.Where(h => h.Guard && h.Carrying == null).Select(h => (P: h.Torch, D: h.TorchDir, R: 20f, C: new Vector3(1.9f, 1.75f, 1.3f))));
+        var lit = lights.OrderBy(l => Vector3.Distance(l.P, cam.Position)).Take(2).ToList();
+        for (int i = 0; i < lit.Count; i++) { sp[i] = new(lit[i].P, lit[i].R); sd[i] = lit[i].D; sc[i] = lit[i].C; }
         SetShaderValueV(shader, U("spotPos"), sp, ShaderUniformDataType.Vec4, 2); SetShaderValueV(shader, U("spotDir"), sd, ShaderUniformDataType.Vec3, 2); SetShaderValueV(shader, U("spotCol"), sc, ShaderUniformDataType.Vec3, 2);
         Rlgl.EnableShader(shader.Id); int slot = 10; Rlgl.ActiveTextureSlot(slot); Rlgl.EnableTexture(shadow.Depth.Id);
         Rlgl.SetUniform(U("shadowMap"), &slot, (int)ShaderUniformDataType.Int, 1); Rlgl.ActiveTextureSlot(0);
 
-        Draw(room, Matrix4x4.Identity); Movers(w, time);
-        foreach (var q in puffs) Draw(ball, S(q.Size * MathF.Min(1, q.Life * 3)) * T(q.P), q.C);
+        Draw(room, Matrix4x4.Identity); Movers(w, time, viewer);
+        // Puffs right at the lens would blot out a first-person view.
+        foreach (var q in puffs) if (Vector3.DistanceSquared(q.P, cam.Position) > .36f) Draw(ball, S(q.Size * MathF.Min(1, q.Life * 3)) * T(q.P), q.C);
 
         // Glints make loot readable from across the room.
         var toCam = cam.Position;
-        foreach (var l in w.Loots) if (!l.Gone && l.Holder == null)
+        foreach (var l in w.Loots) if (!l.Gone && l.Holder == null && l.Carrier == null)
         {
             float tw = MathF.Sin(time * 2.2f + l.Spin * 3); if (tw < .2f && l.Def != w.Wanted) continue;
             float yaw = MathF.Atan2(toCam.X - l.Pos.X, toCam.Z - l.Pos.Z);
@@ -181,6 +319,7 @@ void main(){
             var c = Mood(v); c.A = 14;
             Draw(cone, S(7.5f, 9.5f, 7.5f) * S(1, 1, .16f) * Rx(-MathF.PI / 2) * Ry(v.Yaw) * T(v.Eye), c);
         }
+        foreach (var h in w.Humans) if (h.Guard && h.Carrying == null) Draw(cone, S(5f, 12f, 5f) * Rx(-MathF.PI / 2) * Rx(.4f) * Ry(h.Yaw) * T(h.Torch), new Color(255, 240, 200, 10));
         EndBlendMode(); Rlgl.EnableDepthMask();
         EndMode3D();
         Rlgl.Viewport(0, 0, GetRenderWidth(), sh);
@@ -191,9 +330,10 @@ void main(){
         Vacuum.Mode.Chase => new Color(255, 70, 50, 255), Vacuum.Mode.Patrol when v.Alert < .15f => new Color(255, 225, 160, 255), _ => new Color(255, 165, 50, 255),
     };
 
-    void Movers(World w, float time)
+    /// <summary>Loot, enemies and bunnies. The first-person viewer's own bunny is skipped (it still casts a shadow).</summary>
+    void Movers(World w, float time, Player? viewer = null)
     {
-        foreach (var l in w.Loots) if (!l.Gone && l.Holder == null) Draw(loot[l.Def], S(1.25f) * Ry(l.Spin) * T(l.Pos), l.Chipped ? new Color(150, 140, 140, 255) : null);
+        foreach (var l in w.Loots) if (!l.Gone && l.Holder == null && l.Carrier == null) Draw(loot[l.Def], S(1.25f) * Ry(l.Spin) * T(l.Pos), l.Chipped ? new Color(150, 140, 140, 255) : null);
         foreach (var v in w.Vacuums)
         {
             float wob = v.Stun > 0 ? MathF.Sin(time * 30) * .05f * MathF.Min(1, v.Stun) : v.State == Vacuum.Mode.Chase ? MathF.Sin(time * 50) * .015f : 0;
@@ -211,13 +351,116 @@ void main(){
             var m = Rz(MathF.Sin(time * 3) * .12f) * Ry(d.Yaw) * T(d.Pos + new Vector3(0, MathF.Sin(time * 2.4f) * .15f, 0));
             Draw(duster, S(1.15f) * m); Draw(rotor, Ry(time * 26) * T(0, 1.4f, 0) * m);
         }
-        foreach (var p in w.Players) if (p.Active) Bunny(p, time);
+        foreach (var h in w.Humans) Person(h, time);
+        foreach (var c in w.Cats) Kitty(c, time);
+        foreach (var p in w.Players) if (p.Active && p != viewer) Bunny(p, time);
+    }
+
+    /// <summary>A walk cycle driven by distance walked: knees bend through the swing, the heel strikes and the toe pushes off,
+    /// the hips drop over the planted foot, shift and twist, and the chest and arms counter-swing a beat behind.
+    /// Everything scales with Gait, so starting, stopping and turning on the spot blend in and out.</summary>
+    void Person(Human h, float time)
+    {
+        int k = h.Guard ? 1 : 0; float g = h.Gait, A = h.Amp * g, ph = h.Phase;
+        static float Smooth(float a, float b, float x) { x = Math.Clamp((x - a) / (b - a), 0, 1); return x * x * (3 - 2 * x); }
+        static float Mix(float a, float b, float t) => a + (b - a) * t;
+
+        // Legs: [0] right (model -x), [1] left. Thigh swings forward by th, knee folds back by kn.
+        Span<float> th = stackalloc float[2], kn = stackalloc float[2], ft = stackalloc float[2];
+        float hipY = 0, crouch = Smooth(0, 1, h.Bend);
+        for (int i = 0; i < 2; i++)
+        {
+            float p = ph + i * MathF.PI, s = MathF.Sin(p), c = MathF.Cos(p);
+            th[i] = A * s + .55f * crouch;
+            // The knee folds as the leg swings through, and stays soft as the foot lands.
+            kn[i] = g * (1.05f * (A / .45f) * MathF.Pow(MathF.Max(0, c), 1.4f) * (s < .6f ? 1 : 1 - (s - .6f) * 2) + .1f) + 1.1f * crouch;
+            // Foot flat on the ground, toe tipped down at push-off and up at heel strike.
+            ft[i] = th[i] - kn[i] + g * (.45f * MathF.Pow(MathF.Max(0, -s), 2) * (c > 0 ? 1 : .35f) - .22f * MathF.Pow(MathF.Max(0, s), 2) * (c > 0 ? 1 : .2f));
+            float drop = 2.1f * MathF.Cos(th[i]) + 2.1f * MathF.Cos(th[i] - kn[i]) + .3f;
+            hipY = MathF.Max(hipY, drop);
+        }
+
+        // Swing: wind up over the shoulder (leaning back), then whip down and through, then ease back.
+        float t = h.State == Human.Mode.Swing ? h.Swing / Human.SwingTime : 0, wind = h.State == Human.Mode.Swing ? Smooth(0, .72f, t) : 0;
+        float hit = h.State == Human.Mode.Swing ? Smooth(.72f, 1, t) : h.Follow;
+        float breathe = MathF.Sin(time * 1.9f + (h.Guard ? 1 : 0)) * .025f;
+        float pR = ph, sR = MathF.Sin(pR), cR = MathF.Cos(pR);
+        float twist = g * .1f * sR - .25f * wind + .3f * hit, roll = g * .045f * cR, shift = g * .14f * cR;
+        // Bending to pick something up folds at the hips and knees; reaching up to a shelf straightens tall.
+        float bend = Smooth(0, 1, h.Bend), reach = Smooth(0, 1, h.Reaching);
+        float lean = .025f + .018f * h.Speed + .3f * hit - .14f * wind + breathe * .3f + .8f * bend + .25f * reach * (1 - h.ReachHigh) - .08f * reach * h.ReachHigh;
+        float turnLean = Math.Clamp(-h.Turn * .045f * (.3f + g), -.12f, .12f);
+        float idle = h.State is Human.Mode.Pause or Human.Mode.Search ? MathF.Sin(time * 1.1f) * .05f * (1 - g) : 0; // weight shifting from foot to foot
+
+        var root = S(.78f) * Rz(turnLean) * Ry(h.Yaw) * T(h.Pos);
+        var hipF = Ry(twist * .7f) * Rz(roll + idle * .5f) * T(shift + idle * 1.4f, hipY, 0) * root;
+        Draw(hips[k], T(0, -4.45f, 0) * hipF);
+        for (int i = 0; i < 2; i++)
+        {
+            float side = i == 0 ? -1 : 1;
+            var tf = Rx(-th[i]) * T(side * .42f, 0, 0) * hipF; Draw(thigh[k], tf);
+            var sf = Rx(kn[i]) * T(0, -2.1f, 0) * tf; Draw(shin[k], sf);
+            Draw(shoe[k], Rx(ft[i]) * T(0, -2.1f, 0) * sf);
+        }
+        var chestF = Rz(-roll * .6f) * Rx(lean) * Ry(-twist * 1.5f) * T(0, 1.15f + breathe * .4f, 0) * hipF;
+        Draw(chest[k], T(0, -5.6f, 0) * chestF);
+
+        // Arms counter-swing with the opposite leg, a beat behind (follow-through), elbows softly bent.
+        var up = new float[2]; var el = new float[2];
+        for (int i = 0; i < 2; i++)
+        {
+            float p = ph + i * MathF.PI - .45f, s = MathF.Sin(p), C = (.3f + .05f * h.Speed) * g;
+            up[i] = C * s + .04f - breathe * .5f;
+            el[i] = -(.22f + g * .45f * MathF.Max(0, -s) + breathe * .3f);
+        }
+        float worldR = 0, worldL = 0; // the forearms' pitch in the chest frame, for aiming the tools
+        // Right arm: dusting when the maid stops, and the weapon swing for both.
+        if (!h.Guard && h.Busy > .01f)
+        {
+            float b = Smooth(0, 1, h.Busy), f = time * 5.5f;
+            up[0] = Mix(up[0], -1.25f + .22f * MathF.Sin(f), b); el[0] = Mix(el[0], -.75f + .32f * MathF.Sin(f + .9f), b);
+        }
+        if (wind > 0 || hit > 0)
+        {
+            float u = Mix(up[0], -2.7f, wind), e = Mix(el[0], -1.35f, wind);
+            up[0] = Mix(u, 1.05f, hit); el[0] = Mix(e, -.1f, hit);
+        }
+        // Left arm: the guard holds the torch out ahead, bobbing a little with each step.
+        if (h.Guard && h.Carrying == null) { up[1] = -1f + g * .05f * MathF.Sin(2 * ph) - breathe * .3f; el[1] = -.45f; }
+        // Left arm also carries strays: held in front at the chest, reached down to pick up, held out to a shelf to put back.
+        if (h.Carrying != null) { up[1] = -.55f + g * .04f * MathF.Sin(2 * ph); el[1] = -1.15f; }
+        if (bend > 0) { up[1] = Mix(up[1], -.35f, bend); el[1] = Mix(el[1], -.05f, bend); }
+        if (reach > 0) { up[1] = Mix(up[1], -(1f + 1.7f * h.ReachHigh), reach); el[1] = Mix(el[1], -.15f, reach); }
+
+        Matrix4x4 Arm(int i, out Matrix4x4 hand)
+        {
+            float side = i == 0 ? -1 : 1;
+            var uf = Rx(up[i]) * T(side * 1.25f, 2.45f, 0) * chestF; Draw(upper[k], uf);
+            var ff = Rx(el[i]) * T(0, -1.5f, 0) * uf; Draw(fore[k], ff);
+            hand = T(0, -1.55f, .3f) * ff; return ff;
+        }
+        Arm(0, out var rHand); Arm(1, out var lHand);
+        worldR = up[0] + el[0] + lean; worldL = up[1] + el[1] + lean;
+        if (h.Guard)
+        {
+            Draw(baton, Rx(2.4f) * rHand); // tip forward and down; over the shoulder in a wind-up
+            if (h.Carrying == null) Draw(torch, Rx(2f - worldL) * lHand); // always aimed ahead and down (Human.TorchDir)
+            else Draw(torch, Rx(MathF.PI) * T(1.15f, 1.2f, .2f) * hipF); // clipped to the belt, lens down
+        }
+        else
+        {
+            // Walking, the duster rides along with the hand; dusting, it flicks at the furniture.
+            float rel = Mix(1.55f, .95f + .35f * MathF.Sin(time * 9.5f) - worldR, Smooth(0, 1, h.Busy) * (1 - wind) * (1 - hit));
+            var tool = Rx(rel) * rHand; Draw(plume, T(0, 1.9f, 0) * tool); Draw(baton, S(.6f, .7f, .6f) * tool, new Color(120, 70, 40, 255));
+        }
+        // A stray being carried home sits in the left hand.
+        if (h.Carrying != null) Draw(loot[h.Carrying.Def], S(1.25f) * Ry(h.Yaw) * T(lHand.Translation + new Vector3(0, -.35f, 0)), h.Carrying.Chipped ? new Color(150, 140, 140, 255) : null);
     }
 
     void Bunny(Player p, float time)
     {
         float run = MathF.Min(1, new Vector2(p.Vel.X, p.Vel.Z).Length() / 6), hop = p.Grounded ? MathF.Abs(MathF.Sin(p.Bob * 1.6f)) * .16f * run : 0;
-        float breathe = MathF.Sin(time * 3 + p.Id) * .02f, sq = p.Squash - breathe, low = p.Creeping && p.Grounded ? .78f : 1, grow = 1 + p.Weight * .012f;
+        float breathe = MathF.Sin(time * 3 + p.Id) * .02f, sq = p.Squash - breathe, low = p.Creeping && p.Grounded ? Player.CrouchH / Player.H : 1, grow = 1 + p.Weight * .012f;
         var root = Ry(p.Facing) * T(p.Pos);
         var body = S((1 + sq * .5f) * grow, (1 - sq) * low * grow, (1 + sq * .5f) * grow) * Rx(p.Climbing ? -.5f : run * .16f) * T(0, .46f * low * grow + hop, 0) * root;
         Draw(fluff[p.Id], body);

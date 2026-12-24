@@ -9,21 +9,25 @@ public static class SelfTest
         int bad = 0, loot = 0;
         for (int i = 0; i < levels; i++)
         {
-            int night = 1 + i % 9; var w = new World(1000 + i * 77, night, 1, new Upgrades());
+            // Every third level is a museum heist.
+            int night = 1 + i % 9; var w = new World(1000 + i * 77, night, 1, new Upgrades(), i % 3 == 2);
             w.Vacuums.Clear(); w.Dusters.Clear();
-            loot += w.Loots.Count; var miss = Unreachable(w); bad += miss.Count;
+            loot += w.Loots.Count;
+            // Reachability starts in the garden, so it also proves the house can be broken into.
+            int all = w.Loots.Count; var miss = Unreachable(w); bad += miss.Count;
+            if (miss.Count == all) Console.WriteLine($"  level {i} night {night}: could not break in");
             foreach (var m in miss) Console.WriteLine($"  level {i} night {night}: cannot reach {m.Def.Name} at {m.Pos}");
-            int cut = 0; var v0 = new Vacuum { Pos = w.Level.Dock };
-            for (int x = 0; x < w.Level.Gw; x += 3) for (int z = 0; z < w.Level.Gd; z += 3) if (w.Level.Free(x, z) && w.Level.Path(v0.Pos, new(x + .5f, 0, z + .5f)).Count == 0) cut++;
-            if (cut > 0) Console.WriteLine($"  level {i}: {cut} nav cells cut off");
+            var cut = new List<Vector3>(); var v0 = new Vacuum { Pos = w.Level.Dock };
+            for (int x = 0; x < w.Level.Gw; x += 3) for (int z = 0; z < w.Level.Gd; z += 3) if (w.Level.Free(x, z) && w.Level.Path(v0.Pos, new(x + .5f, 0, z + .5f)).Count == 0) cut.Add(new(x + .5f, 0, z + .5f));
+            if (cut.Count > 0) Console.WriteLine($"  level {i}: {cut.Count} nav cells cut off, e.g. {string.Join(", ", cut.Take(3).Select(p => $"{p.X},{p.Z} ({w.Level.RoomAt(p)?.Name})"))}");
         }
         Console.WriteLine($"Reach: {loot - bad}/{loot} loot reachable across {levels} levels");
 
         int spotted = 0, captured = 0, banked = 0; 
         for (int i = 0; i < levels; i++)
         {
-            var rng = new Random(i); var w = new World(i, 1 + i % 9, 2, new Upgrades()); var inp = new PlayerInput[2];
-            for (int f = 0; f < 60 * 215 && !w.Won && !w.Lost; f++)
+            var rng = new Random(i); var w = new World(i, 1 + i % 9, 2, new Upgrades(), i % 3 == 2); var inp = new PlayerInput[2];
+            for (int f = 0; f < 60 * (World.NightLength + 5) && !w.Won && !w.Lost; f++)
             {
                 if (f % 25 == 0) for (int p = 0; p < 2; p++)
                 {
@@ -33,16 +37,632 @@ public static class SelfTest
                 w.Update(inp, 1 / 60f);
                 foreach (var e in w.Events) { if (e.Kind == Ev.Spotted) spotted++; if (e.Kind == Ev.Captured) captured++; if (e.Kind == Ev.Deposit) banked++; }
                 w.Events.Clear();
-                foreach (var p in w.Players) if (!float.IsFinite(p.Pos.X + p.Pos.Y + p.Pos.Z) || p.Pos.Y < -.5f || p.Pos.X < 0 || p.Pos.X > w.Level.W || p.Pos.Z < 0 || p.Pos.Z > w.Level.D) { Console.WriteLine($"  player escaped in soak {i}: {p.Pos}"); return 1; }
+                foreach (var p in w.Players) if (!float.IsFinite(p.Pos.X + p.Pos.Y + p.Pos.Z) || p.Pos.Y < -.5f || p.Pos.X < w.Level.MinX || p.Pos.X > w.Level.MaxX || p.Pos.Z < w.Level.MinZ || p.Pos.Z > w.Level.D) { Console.WriteLine($"  player escaped in soak {i}: {p.Pos}"); return 1; }
             }
             if (!w.Won && !w.Lost) { Console.WriteLine($"  night {i} never ended"); bad++; }
         }
         Console.WriteLine($"Soak: {levels} nights finished, {spotted} spottings, {captured} captures, {banked} deposits");
         // A full haul carried onto the vent must bank, meet the quota and let the player leave.
-        var win = new World(3, 1, 1, new Upgrades()); foreach (var l in win.Loots) { l.Holder = win.Players[0]; win.Players[0].Held.Add(l); }
+        var win = new World(3, 1, 1, new Upgrades()); win.Players[0].Pos = win.Level.Vent + new Vector3(0, .1f, 0);
+        foreach (var l in win.Loots) { l.Holder = win.Players[0]; win.Players[0].Held.Add(l); }
         for (int f = 0; f < 90; f++) win.Update(new[] { new PlayerInput { GrabHeld = true } }, 1 / 60f);
-        bool ok = win.Won && win.Banked == win.Total; Console.WriteLine($"Win: {(ok ? "ok" : "FAILED")}, banked ${win.Banked} against a ${win.Quota} quota");
-        return bad == 0 && ok ? 0 : 1;
+        bool ok = win.Won && win.Banked == win.Total && win.VentFound;
+        // The vent stays hidden from a player who is still outside.
+        var hid = new World(3, 1, 1, new Upgrades()); for (int f = 0; f < 30; f++) hid.Update(new PlayerInput[1], 1 / 60f);
+        if (hid.VentFound) { Console.WriteLine("  vent was revealed before anyone got inside"); ok = false; } Console.WriteLine($"Win: {(ok ? "ok" : "FAILED")}, banked ${win.Banked} against a ${win.Quota} quota");
+        // Static and stamina: static never refills by itself, only by running along the ground (faster on a rug);
+        // sprinting drains stamina until you're winded, and it comes back on its own.
+        bool sparkOk = true; float idleGain, walkGain, runGain, rugGain = 0, windedAt = -1, breathBack = -1, lightBack = 0, heavyBack = 0;
+        {
+            var sw = new World(11, 1, 1, new Upgrades()); sw.Vacuums.Clear(); sw.Humans.Clear(); sw.Dusters.Clear(); sw.Cats.Clear();
+            var sp = sw.Players[0]; var lv = sw.Level;
+            // Somewhere open indoors, off any rug, with room to run back and forth along x.
+            Vector3 home = default; bool found = false;
+            for (int tries = 0; tries < 400 && !found; tries++)
+            {
+                var q = lv.NearestFree(new Vector3(4 + (tries * 7.3f) % (lv.W - 8), 0, 4 + (tries * 3.1f) % (lv.HouseD - 8)), false);
+                if (lv.OnRug(q)) continue;
+                bool clear = true; for (float dx = -2.5f; dx <= 2.5f && clear; dx += .5f) clear = !lv.Any(Physics.Body(q + new Vector3(dx, .1f, 0), Player.R, Player.H)) && !lv.OnRug(q + new Vector3(dx, 0, 0));
+                if (clear) { home = q; found = true; }
+            }
+            float Run(Vector3 at, float secs, bool sprint, bool still, float swing)
+            {
+                sp.Pos = at + new Vector3(0, .05f, 0); sp.Vel = default; sp.Static = 0; sp.Stamina = 1; sp.Winded = false;
+                for (int f = 0; f < secs * 60; f++)
+                {
+                    float dir = ((int)(f / (swing * 60)) % 2 == 0) ? 1 : -1;
+                    sw.Update(new[] { new PlayerInput { Move = still ? default : new Vector2(dir, 0), Sprint = sprint } }, 1 / 60f);
+                    sw.Events.Clear();
+                }
+                return sp.Static;
+            }
+            idleGain = Run(home, 5, false, true, 1); walkGain = Run(home, 3, false, false, .35f); runGain = Run(home, 3, true, false, .25f);
+            // On the biggest rug, running along its long side.
+            var big = lv.Rugs.OrderByDescending(g => (g.x1 - g.x0) * (g.z1 - g.z0)).FirstOrDefault();
+            if (lv.Rugs.Count > 0)
+            {
+                var rc = new Vector3((big.x0 + big.x1) / 2, 0, (big.z0 + big.z1) / 2); bool alongX = big.x1 - big.x0 >= big.z1 - big.z0;
+                sp.Pos = rc + new Vector3(0, .05f, 0); sp.Vel = default; sp.Static = 0; sp.Stamina = 1;
+                float half = (alongX ? big.x1 - big.x0 : big.z1 - big.z0) / 2 - .6f, swing = MathF.Max(.06f, half / 9);
+                for (int f = 0; f < 180; f++)
+                {
+                    float dir = ((int)(f / (swing * 60) + .5f) % 2 == 0) ? 1 : -1;
+                    sw.Update(new[] { new PlayerInput { Move = alongX ? new Vector2(dir, 0) : new Vector2(0, dir), Sprint = true } }, 1 / 60f); sw.Events.Clear();
+                }
+                rugGain = sp.Static;
+            }
+            // Sprint flat out until winded, then rest.
+            sp.Pos = home + new Vector3(0, .05f, 0); sp.Vel = default; sp.Stamina = 1; sp.Winded = false;
+            for (int f = 0; f < 60 * 8; f++)
+            {
+                float dir = ((int)(f / 15) % 2 == 0) ? 1 : -1;
+                bool resting = windedAt >= 0;
+                sw.Update(new[] { new PlayerInput { Move = resting ? default : new Vector2(dir, 0), Sprint = !resting } }, 1 / 60f); sw.Events.Clear();
+                if (windedAt < 0 && sp.Winded) windedAt = f / 60f;
+                if (windedAt >= 0 && breathBack < 0 && sp.Stamina >= .99f) breathBack = f / 60f - windedAt;
+            }
+            // Getting your breath back from empty, travelling light and then slowed by a heavy load: half as fast.
+            float Recover()
+            {
+                sp.Pos = home + new Vector3(0, .05f, 0); sp.Vel = default; sp.Stamina = 0; sp.Winded = true;
+                for (int f = 1; f < 60 * 12; f++) { sw.Update(new PlayerInput[1], 1 / 60f); sw.Events.Clear(); if (sp.Stamina >= .99f) return f / 60f; }
+                return 99;
+            }
+            lightBack = Recover();
+            foreach (var l in sw.Loots.Where(l => l.Holder == null).Take(40)) { if (sp.Heavy(sw)) break; l.Holder = sp; l.Resting = false; sp.Held.Add(l); }
+            heavyBack = sp.Heavy(sw) ? Recover() : -1;
+            foreach (var l in sp.Held) l.Holder = null; sp.Held.Clear();
+            float ratio = heavyBack / lightBack;
+            sparkOk = found && ratio > 1.8f && ratio < 2.2f && idleGain == 0 && walkGain == 0 && runGain > .5f && runGain < 1.01f && (lv.Rugs.Count == 0 || rugGain > runGain * 1.25f || rugGain >= .99f)
+                && windedAt > 3 && windedAt < 6 && breathBack > 0 && breathBack < 4;
+            if (!sparkOk) Console.WriteLine($"  static: found {found}, idle {idleGain:0.00}, walk {walkGain:0.00}, run {runGain:0.00}, rug {rugGain:0.00}; winded after {windedAt:0.0}s, breath back in {breathBack:0.0}s, from empty {lightBack:0.0}s light vs {heavyBack:0.0}s slowed");
+        }
+        Console.WriteLine($"Static: {(sparkOk ? "ok" : "FAILED")}, none back standing or walking, {runGain:P0} from 3s running ({rugGain:P0} on a rug); winded after {windedAt:0.0}s sprinting, breath back {breathBack:0.0}s later, or {heavyBack:0.0}s from empty when slowed vs {lightBack:0.0}s light");
+        // Loot scales with the party: a solo share each, so two players get twice the solo amount and four get four times
+        // (capped by the display spots there are), and the quota is the same share of it either way.
+        bool lootOk = true, catsOk = new[] { 1, 1, 1, 2 }.Select((n, i) => World.CatsFor(i + 1) == n).All(b => b); int lootMin = 999, lootMax = 0; float fill = 1; float catGap = 1e9f;
+        foreach (bool mu in new[] { false, true }) for (int n = 1; n <= 10; n += 3)
+            {
+                int night = mu ? Math.Max(4, n) : n; var got = new int[5]; var quota = new float[5]; int spots = 0;
+                for (int pl = 1; pl <= 4; pl++) { var lw = new World(4400 + n, night, pl, new Upgrades(), mu); got[pl] = lw.Loots.Count; if (lw.Cats.Count != World.CatsFor(pl)) catsOk = false; for (int a = 0; a < lw.Cats.Count; a++) for (int b = a + 1; b < lw.Cats.Count; b++) catGap = MathF.Min(catGap, Vector3.Distance(lw.Cats[a].Pos, lw.Cats[b].Pos)); spots = lw.SpotCount; quota[pl] = lw.Quota / (float)lw.Total; if (pl == 4) fill = MathF.Min(fill, got[4] / (float)World.LootFor(night, 4)); }
+                lootMin = Math.Min(lootMin, got[1]); lootMax = Math.Max(lootMax, got[4]);
+                bool scaled = Enumerable.Range(1, 4).All(pl => got[pl] == Math.Min(spots, World.LootFor(night, pl))) && got[1] == World.LootFor(night, 1) && got[2] == 2 * got[1];
+                bool fair = Enumerable.Range(2, 3).All(pl => MathF.Abs(quota[pl] - quota[1]) < .03f);
+                if (!scaled || !fair) { lootOk = false; Console.WriteLine($"  {(mu ? "museum" : "house")} night {night}: loot {got[1]}/{got[2]}/{got[3]}/{got[4]} for 1-4 players ({spots} spots), quota share {quota[1]:P0}/{quota[2]:P0}/{quota[3]:P0}/{quota[4]:P0}"); }
+            }
+        if (catGap < 6) catsOk = false; lootOk &= catsOk;
+        Console.WriteLine($"Cats per party: {(catsOk ? "ok" : "FAILED")}, 1/1/1/2 cats for 1-4 players, a pair starting at least {catGap:0} apart");
+        Console.WriteLine($"Loot: {(lootOk ? "ok" : "FAILED")}, {lootMin} pieces solo up to {lootMax} for four players (where a level runs out of display spots, at least {fill:P0} of four shares still fit), quota the same share for any party");
+        // Load rules: 75% of capacity slows you down, a load of 9+ stops climbing, however few items make it up.
+        // Opera Glasses weigh 3, so three of them are a load of 9 in only three items.
+        var glasses = Catalogue.All.First(d => d.Weight == 3);
+        float walkLight = Walk(0), walkHeavy = Walk(7), climbFree = Climb(glasses, 2), climbFull = Climb(glasses, 3), climbButtons = Climb(Catalogue.All[0], 9);
+        // Static burns twice as fast on a climb while slowed by a heavy load (seven buttons) as when travelling light (five).
+        float drainLight = Drain(Catalogue.All[0], 5), drainHeavy = Drain(Catalogue.All[0], 7);
+        bool loadOk = drainHeavy / drainLight > 1.8f && drainHeavy / drainLight < 2.2f && walkHeavy < walkLight * .75f && climbFree > 3 && climbFull < 2f && climbButtons < 2f; // a plain jump tops out near 1.5
+        Console.WriteLine($"Load: {(loadOk ? "ok" : "FAILED")}, walked {walkLight:0.0} light vs {walkHeavy:0.0} heavy, climbed {climbFree:0.0} at load 6 vs {climbFull:0.0} at load 9 (3 items) and {climbButtons:0.0} at load 9 (9 items); static lasted {1 / drainLight:0.0}s climbing light vs {1 / drainHeavy:0.0}s slowed");
+        // Crawling: crouched, you fit under chairs, sofas and benches (and can't be got at there); standing, you don't.
+        // Let go of crouch under one and you stay down until you've crawled back out.
+        int crawlTries = 0, crawlIn = 0, standOut = 0, stayDown = 0, standUp = 0, kinds = 0;
+        for (int i = 0; i < 6; i++)
+        {
+            var cw = new World(5100 + i, 3, 1, new Upgrades(), i % 2 == 1); var cl = cw.Level; var cp = cw.Players[0];
+            cw.Vacuums.Clear(); cw.Dusters.Clear(); cw.Humans.Clear(); cw.Cats.Clear();
+            var seats = cl.Solids.Where(s => MathF.Abs(s.B.Min.Y - Level.Gap) < .01f && s.B.Max.Y > Level.Gap + .5f && s.B.Max.X - s.B.Min.X > 1.5f && s.B.Max.Z - s.B.Min.Z > 1.5f).Take(8).ToList();
+            kinds += seats.Select(s => MathF.Round(s.B.Max.Y, 1)).Distinct().Count();
+            foreach (var s in seats)
+            {
+                var mid = (s.B.Min + s.B.Max) / 2; mid.Y = 0; float hx = (s.B.Max.X - s.B.Min.X) / 2, hz = (s.B.Max.Z - s.B.Min.Z) / 2;
+                bool Under(Vector3 q) => MathF.Abs(q.X - mid.X) < hx - .3f && MathF.Abs(q.Z - mid.Z) < hz - .3f;
+                foreach (var dir in new[] { Vector3.UnitX, -Vector3.UnitX, Vector3.UnitZ, -Vector3.UnitZ })
+                {
+                    float reach = MathF.Abs(dir.X) > 0 ? hx : hz; var start = mid - dir * (reach + 1.3f) + new Vector3(0, .02f, 0);
+                    bool free = true; for (float k = 0; k <= 1.3f - Player.R - .05f && free; k += .1f) free = !cl.Any(Physics.Body(start + dir * k, Player.R, Player.H));
+                    if (!free) continue;
+                    crawlTries++;
+                    PlayerInput Go(Vector3 d, bool creep) => new() { Move = new(d.X, d.Z), Creep = creep };
+                    void Run(PlayerInput pi, float secs) { for (int f = 0; f < secs * 60; f++) { cw.Update(new[] { pi }, 1 / 60f); cw.Events.Clear(); } }
+                    cp.Pos = start; cp.Vel = default; cp.Creeping = false; Run(Go(dir, false), 1.6f);
+                    if (!Under(cp.Pos) && !cp.Tucked) standOut++;
+                    cp.Pos = start; cp.Vel = default;
+                    for (int f = 0; f < 60 * 3; f++) { float left = Vector3.Dot(mid - cp.Pos, dir); cw.Update(new[] { Go(left > .2f ? dir : default, true) }, 1 / 60f); cw.Events.Clear(); }
+                    if (Under(cp.Pos) && cp.Tucked) crawlIn++;
+                    Run(Go(default, false), .5f);
+                    if (cp.Creeping && cp.Tucked && !cw.Hit(cp, default, "the test", Ev.Peck, 0)) stayDown++; // and nothing can hit you under there
+                    Run(Go(-dir, false), 3f);
+                    if (!cp.Creeping && !cp.Tucked && !Under(cp.Pos)) standUp++;
+                    break;
+                }
+            }
+        }
+        bool crawlOk = crawlTries >= 10 && kinds >= 2 && crawlIn == crawlTries && standOut == crawlTries && stayDown == crawlTries && standUp == crawlTries;
+        Console.WriteLine($"Crawl: {(crawlOk ? "ok" : "FAILED")}, {crawlTries} chairs, sofas and benches: crawled under {crawlIn}, kept out standing {standOut}, stayed down under {stayDown}, stood up outside {standUp}");
+        bool onlineOk = Online();
+        // People: the maid or guard can walk to every room, spots a bunny in plain view, and the swing lands.
+        int stranded = 0;
+        for (int i = 0; i < levels; i++)
+        {
+            var w = new World(1000 + i * 77, 1 + i % 9, 1, new Upgrades(), i % 3 == 2); var h = w.Humans[0];
+            foreach (var r in w.Level.Rooms)
+                if (w.Level.Path(h.Pos, w.Level.NearestFree(r.Centre, true), true).Count == 0) { stranded++; Console.WriteLine($"  level {i}: the {h.Name} can't walk to the {r.Name}"); }
+        }
+        bool peopleOk = stranded == 0;
+        foreach (bool guard in new[] { false, true })
+        {
+            var w = new World(5, 4, 1, new Upgrades(), guard); w.Vacuums.Clear(); w.Dusters.Clear();
+            var h = w.Humans[0]; var p = w.Players[0]; p.Inside = true;
+            // Stand the bunny a few steps in front of them with an armful of loot, and keep it there.
+            p.Pos = w.Level.NearestFree(h.Pos + h.Fwd * 3, false) + new Vector3(0, .05f, 0); var stand = p.Pos;
+            var d = p.Pos - h.Pos; h.Yaw = MathF.Atan2(d.X, d.Z); h.State = Human.Mode.Pause; h.Timer = 99;
+            foreach (var l in w.Loots.Take(3)) { l.Holder = p; l.Resting = false; p.Held.Add(l); }
+            // The first hit should knock everything loose and cost nothing; back in front of them empty-handed, the next costs a life.
+            int lives = w.Lives; bool seen = false, struck = false, caught = false; int livesAfterFirst = -1, heldAfterFirst = -1;
+            for (int f = 0; f < 60 * 20 && !caught; f++)
+            {
+                if (p.Active && p.Captured <= 0 && (p.Vel.Y == 0 || f % 120 == 0)) { p.Pos = stand; p.Vel = default; }
+                w.Update(new PlayerInput[1], 1 / 60f);
+                foreach (var e in w.Events)
+                {
+                    seen |= e.Kind == Ev.Spotted;
+                    if (e.Kind == Ev.Peck && !struck) { struck = true; livesAfterFirst = w.Lives; heldAfterFirst = p.Held.Count; h.State = Human.Mode.Pause; h.Timer = 99; }
+                    caught |= e.Kind == Ev.Captured;
+                }
+                w.Events.Clear();
+            }
+            bool right = struck && livesAfterFirst == lives && heldAfterFirst == 0 && caught && w.Lives == lives - 1;
+            if (!seen || !right) { peopleOk = false; Console.WriteLine($"  {h.Name}: spotted {seen}, first hit {struck} (lives {lives}->{livesAfterFirst}, holding {heldAfterFirst}), then caught {caught} (lives {w.Lives})"); }
+        }
+        // Left alone (nobody broke in), they sweep every room, and a stray dropped on the floor ends up back on display.
+        float sweepMax = 0, tidyMax = 0;
+        for (int i = 0; i < Math.Min(levels, 6); i++)
+        {
+            var w = new World(2000 + i * 53, 1 + i, 1, new Upgrades(), i % 3 == 2); w.Vacuums.Clear(); w.Dusters.Clear(); var h = w.Humans[0];
+            // Knock the loot nearest the far end off its shelf onto the floor of another room.
+            var room = w.Level.Rooms.OrderBy(r => Vector3.Distance(r.Centre, h.Pos)).ElementAt(w.Level.Rooms.Count / 2);
+            var stray = w.Loots.OrderBy(l => Vector3.Distance(l.Home, room.Centre)).First();
+            stray.Pos = w.Level.NearestFree(room.Centre, true) + new Vector3(.4f, .05f, .3f); stray.Resting = true;
+            float swept = -1, tidied = -1;
+            for (int f = 0; f < 60 * 400 && (swept < 0 || tidied < 0); f++)
+            {
+                w.Update(new PlayerInput[1], 1 / 60f); w.Events.Clear();
+                if (swept < 0 && h.RoomsVisited == w.Level.Rooms.Count) swept = f / 60f;
+                if (tidied < 0 && stray.Pos == stray.Home && stray.Carrier == null && stray.Resting) tidied = f / 60f;
+            }
+            if (swept < 0 || tidied < 0) { peopleOk = false; Console.WriteLine($"  level {i}: the {h.Name} visited {h.RoomsVisited}/{w.Level.Rooms.Count} rooms, stray {(tidied < 0 ? $"still at {stray.Pos}, home {stray.Home}" : "returned")}"); }
+            sweepMax = MathF.Max(sweepMax, swept); tidyMax = MathF.Max(tidyMax, tidied);
+        }
+        // Missing loot: with nothing touched they suspect nothing; take three pieces and they notice the gaps and raise the alarm.
+        int falseAlarms = 0; float noticeMax = 0, againMax = 0;
+        for (int i = 0; i < Math.Min(levels, 6); i++)
+        {
+            var calm = new World(3000 + i * 41, 1 + i, 1, new Upgrades(), i % 3 == 2); calm.Vacuums.Clear(); calm.Dusters.Clear();
+            for (int f = 0; f < 60 * 60; f++) { calm.Update(new PlayerInput[1], 1 / 60f); calm.Events.Clear(); }
+            falseAlarms += calm.Humans[0].Suspicion;
+            var w = new World(3000 + i * 41, 1 + i, 1, new Upgrades(), i % 3 == 2); w.Dusters.Clear(); var h = w.Humans[0]; var thief = w.Players[0];
+            // The bunny (still out in the garden, so nobody chases it) has three pieces from the room furthest from the guard.
+            var far = w.Level.Rooms.Where(r => w.Loots.Count(l => r.Contains(l.Home)) >= 3).OrderByDescending(r => Vector3.Distance(r.Centre, h.Pos)).First();
+            foreach (var l in w.Loots.Where(l => far.Contains(l.Home)).Take(3)) { l.Holder = thief; l.Resting = false; thief.Held.Add(l); }
+            float raised = -1;
+            for (int f = 0; f < 60 * (int)World.NightLength && raised < 0; f++)
+            {
+                w.Update(new PlayerInput[1], 1 / 60f);
+                foreach (var e in w.Events) if (e.Kind == Ev.Alarm) raised = f / 60f;
+                w.Events.Clear();
+            }
+            if (raised < 0 || thief.Held.Count < 3) { peopleOk = false; Console.WriteLine($"  level {i}: within one night the {h.Name} noticed only {h.Suspicion}/3 gaps in the {far.Name}; unseen at {string.Join(", ", thief.Held.Where(l => !h.Noticed(l)).Select(l => l.Home))}"); }
+            noticeMax = MathF.Max(noticeMax, raised);
+            if (raised < 0) continue;
+            // Three more from another room: that's six gaps, and the alarm should go off a second time (but not on a fourth or fifth).
+            var next = w.Level.Rooms.Where(r => r != far && w.Loots.Count(l => r.Contains(l.Home) && l.Holder == null) >= 3).OrderByDescending(r => Vector3.Distance(r.Centre, h.Pos)).FirstOrDefault();
+            if (next == null) continue;
+            foreach (var l in w.Loots.Where(l => next.Contains(l.Home) && l.Holder == null).Take(3).ToList()) { l.Holder = thief; l.Resting = false; thief.Held.Add(l); }
+            w.Time = World.NightLength; float again = -1; int early = 0;
+            for (int f = 0; f < 60 * (int)World.NightLength && again < 0; f++)
+            {
+                w.Update(new PlayerInput[1], 1 / 60f);
+                foreach (var e in w.Events) if (e.Kind == Ev.Alarm) { if (h.Suspicion >= 6) again = f / 60f; else early++; }
+                w.Events.Clear();
+            }
+            if (again < 0 || early > 0 || h.Alarms != 2) { peopleOk = false; Console.WriteLine($"  level {i}: second alarm {again:0}s after taking three from the {next.Name}; {h.Suspicion} gaps noticed, {h.Alarms} alarms, {early} too early"); }
+            againMax = MathF.Max(againMax, again);
+        }
+        if (falseAlarms > 0) { peopleOk = false; Console.WriteLine($"  {falseAlarms} spots wrongly noticed as empty on undisturbed nights"); }
+        Console.WriteLine($"Missing: {(falseAlarms == 0 ? "no false alarms" : "FALSE ALARMS")}, three gaps found and the alarm raised within {noticeMax:0}s, three more and it went off again within {againMax:0}s");
+        Console.WriteLine($"People: {(peopleOk ? "ok" : "FAILED")}, every room walkable in {levels} levels; a first hit from the maid or guard drops all your loot, the next costs a life; whole map swept within {sweepMax:0}s, strays put back within {tidyMax:0}s");
+        // Views: nothing taller than a window's or hung picture's bottom edge stands in front of it.
+        int blocked = 0, windows = 0, hung = 0, dropped = 0;
+        for (int i = 0; i < levels; i++)
+        {
+            var lv = new Level(700 + i * 37, 1 + i % 9, i % 3 == 2);
+            foreach (var v in lv.Views)
+            {
+                if (v.Off) { dropped++; continue; }
+                if (v.Window) windows++; else hung++;
+                float d0 = MathF.Min(v.Face, v.Face + v.Inward * Level.ViewDepth), d1 = MathF.Max(v.Face, v.Face + v.Inward * Level.ViewDepth);
+                foreach (var s in lv.Standing)
+                {
+                    bool front = v.AlongX ? s.X0 < v.A1 && s.X1 > v.A0 && s.Z0 < d1 && s.Z1 > d0 : s.Z0 < v.A1 && s.Z1 > v.A0 && s.X0 < d1 && s.X1 > d0;
+                    if (front && s.Top > v.Y0 + .1f) { blocked++; if (blocked <= 4) Console.WriteLine($"  level {i}: something {s.Top:0.0} tall stands in front of a {(v.Window ? "window" : "picture")} at {v.A0:0.0}-{v.A1:0.0} on the wall at {v.Face:0.0}"); }
+                }
+            }
+        }
+        Console.WriteLine($"Views: {(blocked == 0 ? "ok" : "FAILED")}, {windows} windows and {hung} pictures in clear view across {levels} levels ({dropped} pictures left off where a fireplace or other feature stands)");
+        // Entries: from the lawn in front of every way in, walking at it (climbing where needed) gets a bunny inside.
+        int shut = 0, tried = 0;
+        for (int i = 0; i < levels; i++)
+        {
+            var ew = new World(900 + i * 41, 1 + i % 9, 1, new Upgrades(), i % 3 == 2); ew.Vacuums.Clear(); ew.Humans.Clear(); var ep = ew.Players[0];
+            foreach (var (pos, name) in ew.Level.Entries)
+            {
+                tried++;
+                // which way is in: towards the nearest point inside the house
+                var lv = ew.Level; var inner = new Vector3(Math.Clamp(pos.X, 1, lv.W - 1), 0, Math.Clamp(pos.Z, 1, lv.HouseD - 1));
+                var dir = Vector3.Normalize(new Vector3(inner.X - pos.X, 0, inner.Z - pos.Z));
+                // Windows are reached from the water butt, bin, urn or crates below them: start on top of it, as a player would.
+                bool high = pos.Y > 6;
+                bool got = false;
+                foreach (var from in high ? new[] { 1.3f, 1.8f, 2.3f } : new[] { 3.5f })
+                {
+                    ep.Pos = new Vector3(pos.X, high ? 4.2f : .1f, pos.Z) - dir * from; ep.Vel = default; ep.Static = 1; ep.Climbing = false; ep.Inside = false;
+                    for (int f = 0; f < 60; f++) { ep.Update(ew, default, 1 / 60f); ew.Events.Clear(); } // settle on top
+                    for (int f = 0; f < 600 && !got; f++)
+                    {
+                        ep.Update(ew, new PlayerInput { Move = new(dir.X, dir.Z), Jump = f % 90 < 70, JumpPressed = f % 90 == 0 }, 1 / 60f); ew.Events.Clear();
+                        got = lv.Inside(ep.Pos);
+                    }
+                    if (got) break;
+                }
+                if (!got) { shut++; Console.WriteLine($"  level {i}: couldn't get in through the {name} (stuck at {ep.Pos})"); }
+            }
+        }
+        Console.WriteLine($"Entries: {(shut == 0 ? "ok" : "FAILED")}, {tried - shut}/{tried} ways in usable across {levels} levels");
+        // The cat: over one night it gets round (nearly) every room and patch of garden, going in and out of the house; a bunny
+        // it spots gets stalked and pounced on (and loses loot); one up high only gets yowled at.
+        bool catOk = true; float catCover = 1, catTime = 0; int catCross = 99;
+        for (int i = 0; i < Math.Min(levels, 6); i++)
+        {
+            var cw = new World(1500 + i * 61, 1 + i, 1, new Upgrades(), i % 3 == 2); cw.Vacuums.Clear(); cw.Humans.Clear(); cw.Dusters.Clear();
+            var lurker = cw.Players[0]; var cat = cw.Cats[0]; float covered = -1; // the bunny waits down the vent, out of sight
+            for (int f = 0; f < 60 * (int)World.NightLength; f++)
+            {
+                lurker.Pos = cw.Level.Vent + new Vector3(0, .1f, 0); lurker.Vel = default;
+                cw.Update(new PlayerInput[1], 1 / 60f); cw.Events.Clear();
+                if (covered < 0 && cat.ZonesVisited >= cat.ZoneCount * .9f && cat.Crossings >= 2) covered = f / 60f;
+            }
+            float frac = cat.ZonesVisited / (float)cat.ZoneCount; catCover = MathF.Min(catCover, frac); catCross = Math.Min(catCross, cat.Crossings); catTime = MathF.Max(catTime, covered);
+            if (covered < 0) { catOk = false; Console.WriteLine($"  level {i}: the cat covered {cat.ZonesVisited}/{cat.ZoneCount} areas and went in or out {cat.Crossings} times in a night"); }
+        }
+        int pounced = 0, yowled = 0, highPounced = 0, climbedTo = 0, perches = 0;
+        for (int i = 0; i < 6; i++)
+        {
+            var cw = new World(1700 + i * 29, 3, 1, new Upgrades(), i % 3 == 2); cw.Vacuums.Clear(); cw.Humans.Clear(); cw.Dusters.Clear();
+            var cat = cw.Cats[0]; var p = cw.Players[0];
+            // A bunny on the floor a few strides in front of it, carrying three things.
+            Vector3 spot = cat.Pos; for (float d = 6; d > 3; d -= .5f) { var q = cat.Pos + cat.Fwd * d; if (cw.Level.CatFree(q) && cw.Level.Sees(cat.Eye, q + new Vector3(0, .45f, 0))) { spot = q; break; } }
+            if (spot == cat.Pos) { cat.Yaw += MathF.PI; spot = cat.Pos + cat.Fwd * 4; }
+            p.Pos = new(spot.X, .02f, spot.Z); p.Vel = default;
+            for (int k = 0; k < 3; k++) { var l = new Loot { Def = Catalogue.All[0], Holder = p, Resting = false }; cw.Loots.Add(l); p.Held.Add(l); }
+            bool hit = false;
+            for (int f = 0; f < 60 * 20 && !hit; f++) { cw.Update(new PlayerInput[1], 1 / 60f); hit = cw.Events.Any(e => e.Kind == Ev.Pounce); cw.Events.Clear(); }
+            if (hit && p.Held.Count < 3) pounced++;
+            // Now up on furniture out of reach from the floor but within a leap: it should bound up after the bunny and pounce.
+            var tall = cw.Level.Solids.Where(s => s.B.Max.Y > 4.8f && s.B.Max.Y < Cat.LeapUp - .2f && s.B.Max.X - s.B.Min.X > 1.5f && s.B.Max.Z - s.B.Min.Z > 1.5f && cw.Level.Inside(s.B.Min) && cw.Level.Inside(s.B.Max))
+                .OrderBy(s => Vector3.Distance((s.B.Min + s.B.Max) / 2, cat.Pos)).ToList();
+            foreach (var s in tall)
+            {
+                var c = (s.B.Min + s.B.Max) / 2; var top = new Vector3(c.X, s.B.Max.Y + .02f, c.Z);
+                if (cw.Level.Any(Physics.Body(top, Player.R, Player.H))) continue;
+                // The cat a couple of strides away on the same side of the walls (a short walk, not round through the cat flap).
+                Vector3? beside = null;
+                foreach (var off in new[] { new Vector3(2.5f, 0, 0), new Vector3(-2.5f, 0, 0), new Vector3(0, 0, 2.5f), new Vector3(0, 0, -2.5f), new Vector3(3.5f, 0, 0), new Vector3(-3.5f, 0, 0), new Vector3(0, 0, 3.5f), new Vector3(0, 0, -3.5f) })
+                {
+                    var q = cw.Level.CatNearestFree(c + off); var route = cw.Level.CatPath(q, cw.Level.CatNearestFree(c));
+                    if (cw.Level.Inside(q) && route.Count > 0 && route.Count < 9) { beside = q; break; }
+                }
+                if (beside == null) continue;
+                p.Pos = top; p.Vel = default; p.Captured = 0; p.Shaken = 0;
+                var near = beside.Value; cat.Pos = near; cat.Ground = 0; cat.Yaw = MathF.Atan2(c.X - near.X, c.Z - near.Z); cat.Notice(p); // it watched the bunny climb up there
+                int climbs0 = cat.Climbs; bool up = false;
+                for (int f = 0; f < 60 * 10 && !up; f++)
+                {
+                    if (p.Pos.Y < top.Y - .5f) break;  // knocked off
+                    p.Vel = new(0, MathF.Min(0, p.Vel.Y), 0);
+                    cw.Update(new PlayerInput[1], 1 / 60f);
+                    up = cw.Events.Any(e => e.Kind == Ev.Pounce); cw.Events.Clear();
+                }
+                perches++; if (up && cat.Climbs > climbs0) climbedTo++;
+                break;
+            }
+            // And hovering high over open floor, with nothing to climb: it can only sit underneath and yowl.
+            {
+                var open = cw.Level.CatNearestFree(cw.Level.Start + new Vector3(4, 0, -4));
+                var sky = new Vector3(open.X, 14, open.Z);
+                cat.Pos = cw.Level.CatNearestFree(open + new Vector3(2, 0, 0)); cat.Ground = 0; cat.State = Cat.Mode.Chase; cat.Alert = 1; cat.Timer = 3; cat.Yaw = MathF.Atan2(open.X - cat.Pos.X, open.Z - cat.Pos.Z);
+                bool meow = false, jumped = false;
+                for (int f = 0; f < 60 * 6; f++)
+                {
+                    p.Pos = sky; p.Vel = default; p.Captured = 0; p.Shaken = 0;
+                    cw.Update(new PlayerInput[1], 1 / 60f);
+                    meow |= cw.Events.Any(e => e.Kind == Ev.Meow) && cat.State == Cat.Mode.Watch; jumped |= cw.Events.Any(e => e.Kind == Ev.Pounce); cw.Events.Clear();
+                }
+                if (meow) yowled++; if (jumped) highPounced++;
+            }
+        }
+        // Its meow calls whoever's on duty, from anywhere in the house, and never the vacuums: only a person calls them.
+        int called = 0, vacCalled = 0, callTrials = 0;
+        for (int i = 0; i < 6; i++)
+        {
+            var cw = new World(1900 + i * 31, 3, 1, new Upgrades(), i % 3 == 2); cw.Dusters.Clear();
+            var cat = cw.Cats[0]; var p = cw.Players[0]; var h = cw.Humans[0];
+            // The cat somewhere well away from the person, staring up at a bunny hovering out of reach.
+            var spot = cw.Level.CatZones().Select(z => cw.Level.CatNearestFree(new Vector3((z.X0 + z.X1) / 2, 0, (z.Z0 + z.Z1) / 2)))
+                .OrderByDescending(q => Vector3.Distance(q, h.Pos)).First();
+            cat.Pos = spot; cat.Ground = 0; p.Pos = spot + new Vector3(0, 14, 0); p.Vel = default; p.Inside = cw.Level.Inside(spot);
+            foreach (var v in cw.Vacuums) { v.State = Vacuum.Mode.Patrol; v.Alert = 0; }
+            cat.State = Cat.Mode.Chase; cat.Alert = 1; cat.Timer = 3;
+            bool meowed = false, came = false, vac = false;
+            for (int f = 0; f < 60 * 4; f++)
+            {
+                p.Pos = spot + new Vector3(0, 14, 0); p.Vel = default;
+                cw.Update(new PlayerInput[1], 1 / 60f);
+                meowed |= cw.Events.Any(e => e.Kind == Ev.Meow); cw.Events.Clear();
+                if (meowed) { came |= h.State == Human.Mode.Investigate; vac |= cw.Vacuums.Any(v => v.State is Vacuum.Mode.Investigate); }
+            }
+            if (!meowed) continue;
+            callTrials++; if (came) called++; if (vac) vacCalled++;
+        }
+        if (callTrials < 4 || called < callTrials || vacCalled > 0) { catOk = false; Console.WriteLine($"  cat: meowed in {callTrials}/6 trials, the person came {called} times, a vacuum came {vacCalled} times"); }
+        if (pounced < 5 || highPounced > 0 || yowled < 4 || climbedTo < perches - 1 || perches < 3) { catOk = false; Console.WriteLine($"  cat: pounced on {pounced}/6 bunnies on the floor, climbed up to {climbedTo}/{perches} up on furniture, yowled at {yowled}/6 out of reach, pounced on {highPounced} out of reach"); }
+        Console.WriteLine($"Cat: {(catOk ? "ok" : "FAILED")}, covered at least {catCover:P0} of the grounds and went in and out {catCross}+ times a night (90% and 2 crossings within {catTime:0}s); pounced on {pounced}/6 bunnies on the floor, climbed up after {climbedTo}/{perches} on furniture, yowled at {yowled}/6 out of reach; its meow fetched the person {called}/{callTrials} times and the vacuums {vacCalled}");
+        // Lips: climbing a chair (seat over its legs) or a museum plinth (top slab over its column) from any side gets
+        // you on top, rather than stuck under the overhang.
+        int lipTries = 0, lipStuck = 0;
+        for (int i = 0; i < levels; i++)
+        {
+            bool museum = i % 3 == 2;
+            var lw = new World(1200 + i * 53, 1 + i % 9, 1, new Upgrades(), museum); lw.Vacuums.Clear(); lw.Humans.Clear(); lw.Dusters.Clear(); var lp = lw.Players[0]; var lv = lw.Level;
+            // chair seats are ChairW square and .3 thick; plinth tops 2.4 square and .2 thick at 3.4
+            var tops = lv.Solids.Where(s => { var z = s.B.Max - s.B.Min; return museum
+                ? MathF.Abs(z.X - 2.4f) < .01f && MathF.Abs(z.Z - 2.4f) < .01f && MathF.Abs(s.B.Min.Y - 3.4f) < .01f && MathF.Abs(z.Y - .2f) < .01f
+                : MathF.Abs(z.X - Level.ChairW) < .01f && MathF.Abs(z.Z - Level.ChairW) < .01f && MathF.Abs(s.B.Min.Y - (Level.ChairSeat - .3f)) < .01f && MathF.Abs(z.Y - .3f) < .01f; }).Take(6).ToList();
+            foreach (var top in tops)
+            {
+                var c = (top.B.Min + top.B.Max) / 2; float half = (top.B.Max.X - top.B.Min.X) / 2;
+                foreach (var d in new[] { Vector3.UnitX, -Vector3.UnitX, Vector3.UnitZ, -Vector3.UnitZ })
+                {
+                    var start = new Vector3(c.X, .02f, c.Z) + d * (half + Player.R + .4f);
+                    if (lv.Any(Physics.Body(start + new Vector3(0, .05f, 0), Player.R + .3f, 6))) continue; // something else in the way
+                    lipTries++; lp.Pos = start; lp.Vel = default; lp.Static = 1; lp.Climbing = false; lp.Grounded = true;
+                    bool up = false; float peak = 0;
+                    for (int f = 0; f < 240 && !up; f++)
+                    {
+                        peak = MathF.Max(peak, lp.Pos.Y);
+                        lp.Update(lw, new PlayerInput { Move = new(-d.X, -d.Z), Jump = true, JumpPressed = f == 0 }, 1 / 60f); lw.Events.Clear();
+                        up = lp.Grounded && lp.Pos.Y > top.B.Max.Y - .05f;
+                    }
+                    up |= peak > top.B.Max.Y + .5f; // up and over a chair back counts: holding forward carries you off the far side
+                    if (!up) { lipStuck++; if (lipStuck <= 4) Console.WriteLine($"  level {i}: stuck climbing a {(museum ? "plinth" : "chair")} from {d}, at {lp.Pos} (top {top.B.Max.Y:0.00})"); }
+                }
+            }
+        }
+        Console.WriteLine($"Lips: {(lipStuck == 0 ? "ok" : "FAILED")}, {lipTries - lipStuck}/{lipTries} climbs onto chairs and plinths made it to the top");
+        // Flicker: two differently coloured boxes with same-facing faces on one plane fight over the depth buffer.
+        int fights = 0;
+        for (int i = 0; i < Math.Min(levels, 9); i++)
+        {
+            var lv = new Level(500 + i * 31, 1 + i, i % 3 == 2); var found = ZFights(lv); fights += found.Count;
+            foreach (var f in found.Take(4)) Console.WriteLine($"  level {i}{(lv.Museum ? " (museum)" : "")}: z-fight at {f}");
+        }
+        Console.WriteLine($"Flicker: {(fights == 0 ? "ok" : "FAILED")}, {fights} coplanar overlaps");
+        return bad == 0 && ok && loadOk && crawlOk && onlineOk && sparkOk && lootOk && peopleOk && blocked == 0 && shut == 0 && lipStuck == 0 && catOk && fights == 0 ? 0 : 1;
+    }
+
+    /// <summary>Pairs of axis-aligned boxes whose same-facing faces share a plane and overlap, in different colours.</summary>
+    public static List<string> ZFights(Level lv)
+    {
+        var boxes = lv.Prims.Where(p => p.Kind == Shape.Box && p.Rot == default).Select(p => (Min: p.C - p.S / 2, Max: p.C + p.S / 2, p.Color)).ToList();
+        const float Cell = 2, Eps = .002f, Area = .02f;
+        var grid = new Dictionary<(int, int), List<int>>();
+        for (int i = 0; i < boxes.Count; i++)
+            for (int x = (int)MathF.Floor(boxes[i].Min.X / Cell); x <= (int)MathF.Floor(boxes[i].Max.X / Cell); x++)
+                for (int z = (int)MathF.Floor(boxes[i].Min.Z / Cell); z <= (int)MathF.Floor(boxes[i].Max.Z / Cell); z++)
+                { if (!grid.TryGetValue((x, z), out var l)) grid[(x, z)] = l = new(); l.Add(i); }
+        var seen = new HashSet<(int, int)>(); var res = new List<string>();
+        static float C(Vector3 v, int a) => a == 0 ? v.X : a == 1 ? v.Y : v.Z;
+        foreach (var l in grid.Values)
+            for (int u = 0; u < l.Count; u++) for (int v = u + 1; v < l.Count; v++)
+            {
+                int a = Math.Min(l[u], l[v]), b = Math.Max(l[u], l[v]); var A = boxes[a]; var B = boxes[b];
+                if (A.Color == B.Color || !seen.Add((a, b))) continue;
+                for (int ax = 0; ax < 3; ax++)
+                {
+                    bool hi = MathF.Abs(C(A.Max, ax) - C(B.Max, ax)) < Eps, lo = MathF.Abs(C(A.Min, ax) - C(B.Min, ax)) < Eps;
+                    if (!hi && !lo) continue;
+                    int p = (ax + 1) % 3, q = (ax + 2) % 3;
+                    float op = MathF.Min(C(A.Max, p), C(B.Max, p)) - MathF.Max(C(A.Min, p), C(B.Min, p));
+                    float oq = MathF.Min(C(A.Max, q), C(B.Max, q)) - MathF.Max(C(A.Min, q), C(B.Min, q));
+                    // Faces on the floor (y = 0 bottoms) are never seen.
+                    if (ax == 1 && lo && !hi && MathF.Abs(C(A.Min, 1)) < .3f) continue;
+                    if (op <= Area || oq <= Area) continue;
+                    // A face is hidden when some other box fills the space just in front of the whole shared patch.
+                    float P = hi ? C(A.Max, ax) : C(A.Min, ax);
+                    float p0 = MathF.Max(C(A.Min, p), C(B.Min, p)), p1 = MathF.Min(C(A.Max, p), C(B.Max, p));
+                    float q0 = MathF.Max(C(A.Min, q), C(B.Min, q)), q1 = MathF.Min(C(A.Max, q), C(B.Max, q));
+                    // Collision solids count too: the camera never gets inside a wall.
+                    bool Covers(Vector3 mn, Vector3 mx) =>
+                        (hi ? C(mn, ax) <= P + Eps && C(mx, ax) > P + Eps : C(mx, ax) >= P - Eps && C(mn, ax) < P - Eps) &&
+                        C(mn, p) <= p0 + Eps && C(mx, p) >= p1 - Eps && C(mn, q) <= q0 + Eps && C(mx, q) >= q1 - Eps;
+                    bool hidden = l.Any(k => k != a && k != b && Covers(boxes[k].Min, boxes[k].Max)) || lv.Solids.Any(s => Covers(s.B.Min, s.B.Max));
+                    if (!hidden)
+                    {   // Or covered by several boxes together: every sample just in front of the patch is inside something.
+                        hidden = true;
+                        for (int si = 0; si < 9 && hidden; si++)
+                        {
+                            float[] fr = { .15f, .53f, .85f }; // off-centre, so samples don't land exactly on a box boundary
+                            float sp = p0 + (p1 - p0) * fr[si % 3], sq = q0 + (q1 - q0) * fr[si / 3];
+                            var pt = new float[3]; pt[ax] = P + (hi ? .006f : -.006f); pt[p] = sp; pt[q] = sq; var v3 = new Vector3(pt[0], pt[1], pt[2]);
+                            bool In(Vector3 mn, Vector3 mx) => v3.X > mn.X && v3.X < mx.X && v3.Y > mn.Y && v3.Y < mx.Y && v3.Z > mn.Z && v3.Z < mx.Z;
+                            var near = grid.TryGetValue(((int)MathF.Floor(v3.X / Cell), (int)MathF.Floor(v3.Z / Cell)), out var nl) ? nl : l;
+                            hidden = near.Any(k => k != a && k != b && In(boxes[k].Min, boxes[k].Max)) || lv.Solids.Any(s => In(s.B.Min, s.B.Max));
+                        }
+                    }
+                    if (!hidden) { res.Add($"{(A.Min + A.Max) / 2:0.00} size {A.Max - A.Min:0.00} #{A.Color:X8} / {(B.Min + B.Max) / 2:0.00} size {B.Max - B.Min:0.00} #{B.Color:X8} {"xyz"[ax]}{(hi ? "+" : "-")}"); break; }
+                }
+            }
+        return res;
+    }
+
+    /// <summary>Online play over loopback: only the right room and password get in, four players at most, everyone's copy of
+    /// the world matches the host's, guests' controls move their bunnies, a tampered message gets the sender cut off, and
+    /// someone dropping out is taken out of the night.</summary>
+    static bool Online()
+    {
+        string why = ""; bool ok = true; void Fail(string s) { ok = false; why += (why == "" ? "" : "; ") + s; }
+        HostSession? host = null; var guests = new List<ClientSession>();
+        try
+        {
+            host = new HostSession("Attic Heist", "dusty-bunny-42", 0, loopbackOnly: true); int port = host.Net.Port;
+            string Refused(string room, string pw) { try { SecureLink.Connect("127.0.0.1", port, room, pw).Close(); return ""; } catch (IOException e) { return e.Message; } }
+            string badPw = Refused("Attic Heist", "dusty-bunny-43"), badRoom = Refused("Cellar Heist", "dusty-bunny-42");
+            if (!badPw.Contains("Wrong")) Fail($"wrong password: '{badPw}'"); if (!badRoom.Contains("Wrong")) Fail($"wrong room: '{badRoom}'");
+            for (int i = 0; i < 3; i++) guests.Add(new ClientSession(SecureLink.Connect("127.0.0.1", port, i == 1 ? "  attic heist " : "Attic Heist", "dusty-bunny-42"), "127.0.0.1"));
+            var t0 = DateTime.UtcNow; while (host.Guests < 3 && DateTime.UtcNow - t0 < TimeSpan.FromSeconds(5)) Thread.Sleep(10);
+            var stray = new List<Event>();
+            // A fifth player gets through the handshake, then is told the game is full.
+            var fifth = new ClientSession(SecureLink.Connect("127.0.0.1", port, "Attic Heist", "dusty-bunny-42"), "127.0.0.1");
+            t0 = DateTime.UtcNow; while (fifth.Ended == null && DateTime.UtcNow - t0 < TimeSpan.FromSeconds(3)) { Thread.Sleep(20); fifth.Pump(stray); }
+            if (fifth.Ended?.Contains("full") != true) Fail($"a fifth player got '{fifth.Ended}'");
+            host.Lobby(); Thread.Sleep(150); foreach (var g in guests) g.Pump(stray);
+            if (host.Guests != 3 || guests.Any(g => g.InLobby != 4)) Fail($"lobby shows {string.Join("/", guests.Select(g => g.InLobby))} with {host.Guests} guests");
+            var up = new Upgrades(); up.Levels[1] = 2;
+            var w = host.Begin(777, 3, false, up); Thread.Sleep(150);
+            foreach (var g in guests) g.Pump(stray);
+            if (guests.Any(g => g.World == null || g.World.Players.Count != 4)) Fail("guests didn't start the night");
+            if (ok)
+            {
+                var pending = new PlayerInput[4]; var events = guests.Select(_ => new List<Event>()).ToArray(); var start = w.Players.Select(p => p.Pos).ToArray();
+                for (int f = 0; f < 60 * 6; f++)
+                {
+                    for (int k = 0; k < 3; k++) { float a = f * .01f + k * 2; guests[k].SendInput(new PlayerInput { Move = new(MathF.Sin(a), MathF.Cos(a)), Sprint = k == 0, JumpPressed = f % 90 == k * 20, Jump = f % 90 < k * 20 + 10, Aim = Vector3.UnitX }, 1 / 60f); }
+                    Thread.Sleep(f % 10 == 0 ? 2 : 0); host.Pump(pending); pending[0] = new PlayerInput { Move = new(1, 0) };
+                    for (int s = 0; s < 2; s++) { w.Update(pending, 1 / 120f); for (int i = 0; i < 4; i++) pending[i].JumpPressed = pending[i].GrabPressed = pending[i].TossPressed = false; }
+                    host.Send(1 / 60f); w.Events.Clear();
+                    for (int k = 0; k < 3; k++) guests[k].Pump(events[k]);
+                }
+                // Let the last snapshot land, then compare everyone's world byte for byte with the host's.
+                for (int f = 0; f < 3; f++) { host.Send(1); w.Events.Clear(); Thread.Sleep(120); for (int k = 0; k < 3; k++) guests[k].Pump(events[k]); }
+                var truth = Net.Snap(w, new Net.Baseline(), Array.Empty<Event>());
+                int same = guests.Count(g => Net.Snap(g.World!, new Net.Baseline(), Array.Empty<Event>()).AsSpan().SequenceEqual(truth));
+                int moved = Enumerable.Range(1, 3).Count(i => Vector3.Distance(start[i], w.Players[i].Pos) > 3);
+                if (same != 3) Fail($"{same}/3 worlds matched the host's");
+                if (moved != 3) Fail($"{moved}/3 guests moved");
+                if (events.Any(e => e.Count == 0)) Fail("events didn't arrive");
+                float perSnap = host.BytesSent / (float)Math.Max(1, host.Snaps);
+                // Tampering: flip a bit in guest 3's next message. The host must drop it and take that bunny out of the night.
+                guests[2].Link.TamperNext = true; guests[2].SendInput(default, 1);
+                t0 = DateTime.UtcNow; while (!w.Players[3].Out && DateTime.UtcNow - t0 < TimeSpan.FromSeconds(3)) { Thread.Sleep(20); host.Pump(pending); }
+                if (!w.Players[3].Out) Fail("a tampered message was accepted");
+                // A guest leaving: out of the night too, and the host keeps going.
+                guests[1].Dispose(); t0 = DateTime.UtcNow; while (!w.Players[2].Out && DateTime.UtcNow - t0 < TimeSpan.FromSeconds(3)) { Thread.Sleep(20); host.Pump(pending); }
+                if (!w.Players[2].Out) Fail("a guest who left stayed in the night");
+                // The host going: the rest are told.
+                host.Dispose(); host = null; t0 = DateTime.UtcNow; while (guests[0].Ended == null && DateTime.UtcNow - t0 < TimeSpan.FromSeconds(3)) { Thread.Sleep(20); guests[0].Pump(stray); }
+                if (guests[0].Ended == null) Fail("a guest wasn't told the host left");
+                bool links = Net.ParseLink(Net.Link("192.168.1.20", 27015, "Attic Heist"), out var la, out var lp, out var lr) && la == "192.168.1.20" && lp == 27015 && lr == "Attic Heist";
+                if (!links) Fail("join links don't round-trip");
+                string cross = CrossProcess(); if (cross != "") Fail("two processes: " + cross);
+                Console.WriteLine($"Online: {(ok ? "ok" : "FAILED")}, wrong password and wrong room refused, 4 players max, 3/3 guests' worlds identical to the host's after 6s, {perSnap / 1024:0.0} KB per snapshot (~{perSnap * 60 / 1024:0} KB/s per guest), tampering cut off, dropouts and a closing host handled, and a guest in a separate process kept an identical world{(ok ? "" : ": " + why)}");
+                return ok;
+            }
+        }
+        catch (Exception e) { Fail(e.GetType().Name + ": " + e.Message); }
+        finally { host?.Dispose(); foreach (var g in guests) g.Link.Close(); }
+        Console.WriteLine($"Online: FAILED: {why}");
+        return false;
+    }
+
+    /// <summary>The world, boiled down to a short fingerprint of everything a snapshot carries.</summary>
+    static string StateHash(World w) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Net.Snap(w, new Net.Baseline(), Array.Empty<Event>())))[..16];
+
+    /// <summary>Run as a separate process (like a friend's PC): join, wander about for the night the host starts, and once the
+    /// host goes quiet print a fingerprint of this copy of the world for the host to compare.</summary>
+    public static int NetGuest(string address, int port, string room, string password)
+    {
+        try
+        {
+            using var g = new ClientSession(SecureLink.Connect(address, port, room, password), address);
+            var evs = new List<Event>(); var t0 = DateTime.UtcNow; var quiet = DateTime.UtcNow; int seen = 0, snaps = 0;
+            while (DateTime.UtcNow - t0 < TimeSpan.FromSeconds(40))
+            {
+                g.Pump(evs);
+                if (g.Ended != null) { Console.WriteLine("ENDED " + g.Ended); return 3; }
+                if (g.Received != seen) { if (g.World != null) snaps += g.Received - seen; seen = g.Received; quiet = DateTime.UtcNow; }
+                if (g.World != null)
+                {
+                    float a = (float)(DateTime.UtcNow - t0).TotalSeconds;
+                    g.SendInput(new PlayerInput { Move = new(MathF.Sin(a), MathF.Cos(a * .7f)), Sprint = true, JumpPressed = (int)(a * 2) % 3 == 0, Aim = Vector3.UnitZ }, 1 / 60f);
+                    if (snaps > 30 && DateTime.UtcNow - quiet > TimeSpan.FromSeconds(1.5)) { Console.WriteLine($"HASH {StateHash(g.World)} {snaps}"); return 0; }
+                }
+                Thread.Sleep(16);
+            }
+            Console.WriteLine("TIMEOUT"); return 2;
+        }
+        catch (Exception e) { Console.WriteLine("ERROR " + e.Message); return 1; }
+    }
+
+    /// <summary>The host's end of the two-process check.</summary>
+    static string CrossProcess()
+    {
+        using var host = new HostSession("Spare Room", "lint-and-fluff", 0, loopbackOnly: true);
+        var exe = Environment.ProcessPath!; var dll = typeof(SelfTest).Assembly.Location;
+        bool viaDotnet = Path.GetFileNameWithoutExtension(exe).Equals("dotnet", StringComparison.OrdinalIgnoreCase);
+        var psi = new System.Diagnostics.ProcessStartInfo(exe) { RedirectStandardOutput = true, UseShellExecute = false };
+        if (viaDotnet) psi.ArgumentList.Add(dll);
+        foreach (var a in new[] { "--netguest", "127.0.0.1", host.Net.Port.ToString(), "spare room", "lint-and-fluff" }) psi.ArgumentList.Add(a);
+        using var child = System.Diagnostics.Process.Start(psi)!;
+        var t0 = DateTime.UtcNow; while (host.Guests < 1 && DateTime.UtcNow - t0 < TimeSpan.FromSeconds(15)) Thread.Sleep(20);
+        if (host.Guests < 1) { try { child.Kill(); } catch { } return "the second process never joined"; }
+        host.Lobby(); Thread.Sleep(100);
+        var w = host.Begin(4242, 5, false, new Upgrades()); var pending = new PlayerInput[World.MaxPlayers];
+        for (int f = 0; f < 60 * 5; f++)
+        {
+            host.Pump(pending); pending[0] = new PlayerInput { Move = new(0, 1) };
+            for (int s = 0; s < 2; s++) { w.Update(pending, 1 / 120f); for (int i = 0; i < pending.Length; i++) pending[i].JumpPressed = pending[i].GrabPressed = pending[i].TossPressed = false; }
+            host.Send(1 / 60f); w.Events.Clear(); Thread.Sleep(16);
+        }
+        host.Send(1); w.Events.Clear(); // the last word, then quiet
+        string mine = StateHash(w), line = "";
+        var read = child.StandardOutput.ReadLineAsync(); if (read.Wait(TimeSpan.FromSeconds(20))) line = read.Result ?? "";
+        if (!child.WaitForExit(5000)) try { child.Kill(); } catch { }
+        if (!line.StartsWith("HASH ")) return $"the second process said '{line}'";
+        var parts = line.Split(' ');
+        return parts[1] == mine ? (Vector3.Distance(w.Players[1].Pos, w.Level.Start) > 3 ? "" : "the second process's bunny never moved") : $"its world ({parts[1]}) differs from the host's ({mine})";
+    }
+
+    static (World, Player) Loaded(LootDef def, int items)
+    {
+        var w = new World(3, 1, 1, new Upgrades()); var p = w.Players[0]; w.Vacuums.Clear();
+        for (int i = 0; i < items; i++) { var l = new Loot { Def = def, Holder = p, Resting = false }; w.Loots.Add(l); p.Held.Add(l); }
+        return (w, p);
+    }
+    static float Walk(int items)
+    {
+        var (w, p) = Loaded(Catalogue.All[0], items); p.Pos = new(5, .1f, w.Level.D - 1.5f); float x0 = p.Pos.X;
+        for (int f = 0; f < 60; f++) { p.Update(w, new PlayerInput { Move = new(1, 0) }, 1 / 60f); w.Events.Clear(); }
+        return p.Pos.X - x0;
+    }
+    /// <summary>Share of a full static charge burnt per second spent clinging, with this load.</summary>
+    static float Drain(LootDef def, int items)
+    {
+        var (w, p) = Loaded(def, items); p.Pos = new(w.Level.DoorX + 7, .1f, w.Level.HouseD + 1.6f); p.Static = 1; float clung = 0;
+        for (int f = 0; f < 150 && p.Static > 0; f++) { p.Update(w, new PlayerInput { Move = new(0, -1), Jump = true, JumpPressed = f < 3 }, 1 / 60f); if (p.Climbing) clung += 1 / 60f; w.Events.Clear(); }
+        return clung > 0 ? (1 - p.Static) / clung : 0;
+    }
+    static float Climb(LootDef def, int items)
+    {
+        var (w, p) = Loaded(def, items); p.Pos = new(w.Level.DoorX + 7, .1f, w.Level.HouseD + 1.6f); float top = 0;
+        for (int f = 0; f < 120; f++) { p.Update(w, new PlayerInput { Move = new(0, -1), Jump = true, JumpPressed = f < 3 }, 1 / 60f); top = MathF.Max(top, p.Pos.Y); w.Events.Clear(); }
+        return top;
     }
 
     // Explores the level by actually driving the player: walk, hop and climb in eight directions from every resting place found.
@@ -56,7 +676,7 @@ public static class SelfTest
             var from = q.Dequeue();
             for (int d = 0; d < 8; d++) for (int kind = 0; kind < 2; kind++)
             {
-                pl.Pos = from; pl.Vel = default; pl.Stamina = 1; pl.Grounded = true; pl.Climbing = false; w.Time = 200;
+                pl.Pos = from; pl.Vel = default; pl.Static = 1; pl.Grounded = true; pl.Climbing = false; w.Time = 200;
                 float a = d * MathF.PI / 4; bool ok = false; int frames = kind == 0 ? 10 : 200;
                 for (int f = 0; f < frames + 60; f++)
                 {

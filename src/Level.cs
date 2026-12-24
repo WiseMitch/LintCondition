@@ -10,7 +10,7 @@ public struct Box
 }
 
 public enum Surface { Hard, Soft, Piano }
-public class Solid { public Box B; public Surface S; }
+public class Solid { public Box B; public Surface S; public bool Glass; internal int Mark; }
 
 public enum Shape { Box, Cylinder, Sphere, Torus }
 
@@ -24,35 +24,141 @@ public struct Prim
 
 public struct Lamp { public Vector3 Pos; public Vector3 Color; public float Radius; }
 
-/// <summary>One randomly furnished shop floor: collision, scenery, loot spots and the vacuum's nav grid.</summary>
+public enum Piece
+{
+    Table, Bookcase, Clock, Armchair, Sofa, Crates, Cabinet, Piano, Fireplace, Bed, Wardrobe, Chair, Plant, FloorLamp, Billiard, Dining, LowTable, Nightstand,
+    // museum exhibits
+    Plinth, Statue, Armour, Sarcophagus, Skeleton, Bench,
+}
+/// <summary>What goes in the middle of a room.</summary>
+public enum Centre { None, Lounge, Dining, Desk, Billiard, Display, Crates, Table, Plinths, Statue, Dinosaur, Sarcophagus, Benches }
+
+/// <summary>How a room is decorated and furnished: a feature piece on its best wall, pieces along the walls, a centre grouping and corner pieces.</summary>
+public record Theme(string Name, uint Paper, uint Stripe, uint Panel, uint Trim, uint Floor, Piece? Feature, Piece[] Wall, Centre Centre, Piece[] Corner);
+
+public class Room
+{
+    public string Name = ""; public Theme T = null!; public int Col, Row; public bool Front;
+    /// <summary>Inner wall faces.</summary>
+    public float X0, Z0, X1, Z1;
+    public int[] Xi = Array.Empty<int>(), Zi = Array.Empty<int>();
+    public bool Contains(Vector3 p, float slack = 0) => p.X > X0 - slack && p.X < X1 + slack && p.Z > Z0 - slack && p.Z < Z1 + slack;
+    public Vector3 Centre => new((X0 + X1) / 2, 0, (Z0 + Z1) / 2);
+}
+
+/// <summary>A window or picture on one face of a wall: the stretch it covers and the height its bottom edge sits at. Nothing taller
+/// than that may stand in front of it. Pictures are only hung once the furniture is in (Draw), unless a room's feature piece
+/// claimed the spot (Off).</summary>
+public class View { public bool AlongX, Window, Off; public float Face, Inward, A0, A1, Y0; public Action? Draw; }
+
+/// <summary>A gap cut through a wall. AlongX walls run along X and sit at z = At; the others sit at x = At.</summary>
+public record struct Hole(bool AlongX, float At, float A0, float A1, float Y0, float Y1);
+
+/// <summary>One randomly furnished house: a front garden, a row or two of rooms joined by doorways, collision, scenery, loot spots and the vacuum's nav grid.</summary>
 public class Level
 {
-    public const float Cell = 10f, Margin = 1.5f, WallH = 15f;
-    public readonly float W, D;
-    public readonly int Nx, Nz;
+    public const float Cell = 10f, Margin = 1.5f, WallH = 15f, Tw = .25f, Garden = 16f, Yard = 14f;
+    /// <summary>The house covers x from 0 to W and z from 0 to HouseD. The grounds wrap all the way round it: the front
+    /// garden runs out to z = D, and a yard Yard wide runs down both sides and across the back.</summary>
+    public float W, D, HouseD;
+    public float MinX => -Yard; public float MinZ => -Yard; public float MaxX => W + Yard;
+    public int Nx, Nz;
     public readonly List<Solid> Solids = new();
     public readonly List<Prim> Prims = new();
     public readonly List<Lamp> Lamps = new();
     public readonly List<Vector3> Spots = new();
     public readonly List<(float x0, float z0, float x1, float z1)> Rugs = new();
-    public Vector3 Vent, Dock;
+    public readonly List<Room> Rooms = new();
+    /// <summary>Ways in from the garden, for the HUD.</summary>
+    public readonly List<(Vector3 Pos, string Name)> Entries = new();
+    public Vector3 Vent, Dock, Start;
+    /// <summary>Points from the wall the vent sits against into its room.</summary>
+    public Vector3 VentNormal = Vector3.UnitX;
+    public Room VentRoom = null!, EntryRoom = null!;
+    public float DoorX, WindowX;
+    /// <summary>The ways in round the side and back: an open side window (on the wall at x = SideAt, facing out along SideOut)
+    /// and a cat flap in the back door, or a loading-bay shutter left ajar at the museum.</summary>
+    public float SideZ, SideAt, SideOut, BackX;
+    /// <summary>Floor kept clear inside a window you climb in through.</summary>
+    readonly List<Rect> entryKeep = new();
     readonly Random rng;
     readonly List<Solid>[,] buckets;
-    const float Bk = 4f;
+    const float Bk = 4f; int stamp;
     public readonly bool[,] Blocked; public readonly int Gw, Gd;
     public const float NavRadius = 1.2f;
+    /// <summary>A second walking grid for the maid or guard: anything up to head height blocks them, so unlike the
+    /// vacuum they walk round tables instead of under them.</summary>
+    public readonly bool[,] TallBlocked;
+    public const float TallRadius = 1.1f, TallHeight = 7.6f;
+    /// <summary>The cat's walking grid covers the whole grounds, garden and house alike (cell (0,0) is at MinX, MinZ). It
+    /// only cares about what's between ankle and shoulder height, so the cat strolls under tables, steps over sills and
+    /// slips through the cat flap or under the loading-bay shutter.</summary>
+    public readonly bool[,] CatBlocked; public readonly int Cw, Cd;
+    public const float CatRadius = .8f, CatLow = .45f, CatHigh = 1.4f;
+
+    int cols, rows;
+    float[] cellX = Array.Empty<float>(), cellZ = Array.Empty<float>(), colX0 = Array.Empty<float>(), colX1 = Array.Empty<float>(), rowZ0 = Array.Empty<float>(), rowZ1 = Array.Empty<float>();
+    readonly List<Hole> holes = new(), decoHoles = new(), doorways = new(), opens = new();
+    public readonly List<View> Views = new();
+    /// <summary>Everything that stands against a wall: its footprint and how tall it is, for the self-test.</summary>
+    public readonly List<(float X0, float Z0, float X1, float Z1, float Top)> Standing = new();
+    /// <summary>How far out from the wall counts as standing in front of a window or picture. Wall pieces all reach into it;
+    /// centre groupings keep 3.4 clear of the walls, so they never do.</summary>
+    public const float ViewDepth = 3.3f;
 
     static readonly uint[] Woods = { 0x7A4A2BFF, 0x8E5A34FF, 0x643A24FF, 0x9A6B40FF };
     static readonly uint[] Cloths = { 0x9C3F4AFF, 0x3F6E72FF, 0x6B4C86FF, 0xB07A35FF, 0x4F7047FF };
-
-    public Level(int seed, int night)
+    const Piece Tb = Piece.Table, Bc = Piece.Bookcase, Ck = Piece.Clock, Ac = Piece.Armchair, Sf = Piece.Sofa, Cr = Piece.Crates, Cb = Piece.Cabinet,
+        Pn = Piece.Piano, Fp = Piece.Fireplace, Bd = Piece.Bed, Wd = Piece.Wardrobe, Ch = Piece.Chair, Pl = Piece.Plant, Fl = Piece.FloorLamp;
+    static readonly Theme[] Themes =
     {
-        rng = new Random(seed);
-        Nx = Math.Min(6, 3 + (night + 1) / 2); Nz = Math.Min(4, 3 + night / 4);
-        W = Nx * Cell + Margin * 2; D = Nz * Cell + Margin * 2;
-        BuildShell();
+        new("Parlour", 0x3E5A5EFF, 0x476669FF, 0x4B3328FF, 0xA07B4AFF, 0x6E4B35FF, Fp, new[] { Bc, Cb, Ck, Ac, Cb }, Centre.Lounge, new[] { Pl, Fl }),
+        new("Library", 0x34503AFF, 0x3C5C43FF, 0x3F2A20FF, 0xB08A4AFF, 0x5E4030FF, Fp, new[] { Bc, Bc, Bc, Bc, Ck }, Centre.Desk, new[] { Fl, Pl }),
+        new("Music Room", 0x553A5CFF, 0x61456AFF, 0x3A2630FF, 0xC09A5AFF, 0x704A38FF, Pn, new[] { Pn, Cb, Ac, Ck, Bc }, Centre.Lounge, new[] { Pl, Fl }),
+        new("Dining Room", 0x6A3536FF, 0x763F40FF, 0x45291FFF, 0xB8904EFF, 0x6A4430FF, Fp, new[] { Cb, Cb, Ck, Bc }, Centre.Dining, new[] { Pl, Fl }),
+        new("Gallery", 0x384366FF, 0x414D73FF, 0x3A2E2AFF, 0xC8A860FF, 0x76533CFF, null, new[] { Cb, Cb, Cb, Ck }, Centre.Display, new[] { Pl }),
+        new("Store Room", 0x5E5440FF, 0x695E48FF, 0x3E3226FF, 0x8E7448FF, 0x5A4636FF, null, new[] { Cr, Cr, Bc, Wd }, Centre.Crates, new[] { Ch, Cr }),
+        new("Study", 0x4A3F2EFF, 0x55493AFF, 0x3A2A1EFF, 0xB0884AFF, 0x5E4232FF, Fp, new[] { Bc, Bc, Cb, Ck, Ac }, Centre.Desk, new[] { Fl, Pl }),
+        new("Bedroom", 0x5E4A5EFF, 0x6A556AFF, 0x45303AFF, 0xC0A070FF, 0x7A5640FF, Bd, new[] { Wd, Cb, Ac, Tb }, Centre.None, new[] { Fl, Pl }),
+        new("Conservatory", 0x3F5E52FF, 0x4A6B5EFF, 0x3A3A2AFF, 0xC8C0A0FF, 0x80664AFF, null, new[] { Pl, Pl, Ac, Cb, Pl }, Centre.Table, new[] { Pl }),
+        new("Nursery", 0x5A6A7AFF, 0x667888FF, 0x4A4050FF, 0xE0C890FF, 0x7E5A42FF, Bd, new[] { Cr, Wd, Ac, Bc }, Centre.None, new[] { Pl, Fl }),
+        new("Drawing Room", 0x6A5A3AFF, 0x766646FF, 0x4A3424FF, 0xC8A060FF, 0x6E4A34FF, Fp, new[] { Pn, Cb, Bc, Sf, Ck }, Centre.Lounge, new[] { Pl, Fl }),
+        new("Billiard Room", 0x2E4A3AFF, 0x365444FF, 0x3A2418FF, 0xA88848FF, 0x5A3A2AFF, null, new[] { Bc, Ck, Ac, Cb }, Centre.Billiard, new[] { Fl }),
+    };
+    const Piece Pi = Piece.Plinth, St = Piece.Statue, Ar = Piece.Armour, Be = Piece.Bench;
+    /// <summary>Galleries for museum nights. Paper is the wall paint, Floor the darker of the two marble tiles.</summary>
+    static readonly Theme[] MuseumThemes =
+    {
+        new("Entrance Hall", 0x6A2E34FF, 0x6A2E34FF, 0x3A2A28FF, 0xC8A860FF, 0x6E6660FF, St, new[] { Pi, Be, Pi, St }, Centre.Statue, new[] { Pl }),
+        new("Egyptian Gallery", 0x8A6A3AFF, 0x8A6A3AFF, 0x4A3420FF, 0xD8B860FF, 0x7A6648FF, null, new[] { St, Cb, Pi }, Centre.Sarcophagus, new[] { Pi }),
+        new("Portrait Gallery", 0x2E4A5EFF, 0x2E4A5EFF, 0x2A2A34FF, 0xC8A860FF, 0x5A5660FF, null, new[] { Be, Pi }, Centre.Benches, new[] { Pl }),
+        new("Sculpture Hall", 0x5A5A62FF, 0x5A5A62FF, 0x34343AFF, 0xD0D0D8FF, 0x6A6A70FF, St, new[] { St, Pi, St }, Centre.Statue, new[] { Pi }),
+        new("Gem Room", 0x3A2A4EFF, 0x3A2A4EFF, 0x24202EFF, 0xC8A8E0FF, 0x4A4458FF, null, new[] { Cb, Cb, Cb }, Centre.Display, new[] { Pi }),
+        new("Armoury", 0x4A3A34FF, 0x4A3A34FF, 0x2E2622FF, 0xA0A8B0FF, 0x5E5650FF, null, new[] { Ar, Ar, Cb, Ar }, Centre.Plinths, new[] { Ar }),
+        new("Natural History", 0x3E5A48FF, 0x3E5A48FF, 0x2E3A30FF, 0xC8B890FF, 0x6A6658FF, null, new[] { Cb, Bc, Pi }, Centre.Dinosaur, new[] { Pl }),
+        new("Antiquities", 0x7A4A36FF, 0x7A4A36FF, 0x40281EFF, 0xD8B070FF, 0x6E5E50FF, null, new[] { Pi, Cb, St }, Centre.Plinths, new[] { Pi }),
+        new("Map Room", 0x4E5A3AFF, 0x4E5A3AFF, 0x34301EFF, 0xC8A860FF, 0x665A48FF, null, new[] { Bc, Cb, Ck }, Centre.Desk, new[] { Pl }),
+        new("Clock Gallery", 0x34424EFF, 0x34424EFF, 0x26262EFF, 0xC8A860FF, 0x5A5A5EFF, null, new[] { Ck, Ck, Cb, Ck }, Centre.Plinths, new[] { Pi }),
+        new("Ceramics Gallery", 0x5E6A7AFF, 0x5E6A7AFF, 0x34384AFF, 0xE0D0B0FF, 0x6A6A72FF, null, new[] { Pi, Cb, Pi }, Centre.Plinths, new[] { Pi }),
+    };
+
+    /// <summary>A museum heist (chosen from the title menu) rather than a house.</summary>
+    public readonly bool Museum;
+    /// <summary>The way-in hint for the start-of-night message.</summary>
+    public string BreakInHint => Museum
+        ? "climb the staff door to the mail slot, use the stone urn to reach the open window, or go round the side and back for the side window and the loading bay"
+        : "climb the front door to the letterbox, use the water butt to reach the open window, or go round the side and back for the side window and the cat flap";
+
+    public Level(int seed, int night, bool museum = false)
+    {
+        rng = new Random(seed); Museum = museum;
+        Layout(night);
+        BuildHouse();
+        if (Museum) BuildMuseumFront(); else BuildFront();
+        BuildGrounds();
         BuildFurniture();
-        buckets = new List<Solid>[(int)(W / Bk) + 3, (int)(D / Bk) + 3];
+        foreach (var v in Views) if (!v.Off) v.Draw?.Invoke(); // pictures go up where nothing ended up in front of them
+        buckets = new List<Solid>[(int)((MaxX - MinX) / Bk) + 3, (int)((D - MinZ) / Bk) + 3];
         for (int i = 0; i < buckets.GetLength(0); i++) for (int j = 0; j < buckets.GetLength(1); j++) buckets[i, j] = new();
         foreach (var s in Solids)
         {
@@ -64,9 +170,25 @@ public class Level
         {
             var p = new Vector3(x + .5f, 0, z + .5f);
             var b = new Box(p + new Vector3(-NavRadius, .12f, -NavRadius), p + new Vector3(NavRadius, 1f, NavRadius));
-            Blocked[x, z] = Any(b) || Vector2.Distance(new(p.X, p.Z), new(Vent.X, Vent.Z)) < 2.9f;
+            // The vacuum stays indoors.
+            Blocked[x, z] = p.Z > HouseD || Any(b) || Vector2.Distance(new(p.X, p.Z), new(Vent.X, Vent.Z)) < 2.9f;
         }
-        Dock = NearestFree(new Vector3(W - 2.2f, 0, Vent.Z > D / 2 ? 2.2f : D - 2.2f));
+        FillPockets(60);
+        TallBlocked = new bool[Gw, Gd];
+        for (int x = 0; x < Gw; x++) for (int z = 0; z < Gd; z++)
+        {
+            var p = new Vector3(x + .5f, 0, z + .5f);
+            TallBlocked[x, z] = Blocked[x, z] || Any(new Box(p + new Vector3(-TallRadius, .12f, -TallRadius), p + new Vector3(TallRadius, TallHeight, TallRadius)));
+        }
+        Cw = (int)(MaxX - MinX); Cd = (int)(D - MinZ); CatBlocked = new bool[Cw, Cd];
+        for (int x = 0; x < Cw; x++) for (int z = 0; z < Cd; z++)
+        {
+            var p = new Vector3(MinX + x + .5f, 0, MinZ + z + .5f);
+            CatBlocked[x, z] = Any(new Box(p + new Vector3(-CatRadius, CatLow, -CatRadius), p + new Vector3(CatRadius, CatHigh, CatRadius)));
+        }
+        var home = Rooms.Count > 1 ? Rooms.Where(r => r != VentRoom).ElementAt(rng.Next(Rooms.Count - 1)) : VentRoom;
+        var corners = new[] { new Vector3(home.X0 + 2.2f, 0, home.Z0 + 2.2f), new Vector3(home.X1 - 2.2f, 0, home.Z0 + 2.2f), new Vector3(home.X0 + 2.2f, 0, home.Z1 - 2.2f), new Vector3(home.X1 - 2.2f, 0, home.Z1 - 2.2f) };
+        Dock = NearestFree(corners.OrderByDescending(c => Vector3.Distance(c, Vent)).First());
     }
 
     float R(float a, float b) => a + (float)rng.NextDouble() * (b - a);
@@ -79,123 +201,1168 @@ public class Level
 
     void Block(Vector3 min, Vector3 max, uint col, Surface s = Surface.Hard, bool visible = true, bool glass = false)
     {
-        Solids.Add(new Solid { B = new Box(min, max), S = s });
+        Solids.Add(new Solid { B = new Box(min, max), S = s, Glass = glass });
         if (visible) Prims.Add(new Prim(Shape.Box, (min + max) / 2, max - min, col, false, glass));
     }
     void Vis(Shape k, Vector3 c, Vector3 s, uint col, bool glow = false, float taper = 1, Vector3 rot = default) =>
         Prims.Add(new Prim(k, c, s, col, glow, false, rot, taper));
 
-    void BuildShell()
+    // ---- layout --------------------------------------------------------------------------
+    float ColStart(int c) => c == 0 ? 0 : colX0[c] - Margin;
+    float ColEnd(int c) => c == cols - 1 ? W : colX1[c] + Margin;
+    float RowStart(int r) => r == 0 ? 0 : rowZ0[r] - Margin;
+    float RowEnd(int r) => r == rows - 1 ? HouseD : rowZ1[r] + Margin;
+
+    /// <summary>Splits the house into a grid of rooms. Cells are 10 units with furniture in the middle; walls between rooms sit in a 3 unit gap.</summary>
+    void Layout(int night)
     {
-        // Floorboards run along X in staggered lengths.
-        for (float z = 0; z < D; z += 1.5f)
+        // About three times the floor space of a one-shop night: 36-54 cells on night 1, up to 108 later.
+        cols = night switch { 1 => 3, 2 or 3 or 4 => 4, _ => 5 };
+        rows = night <= 2 ? 2 : 3;
+        int wide = night switch { 1 => 2, 2 => 4, 3 or 4 or 5 or 6 => 3, _ => 2 }, deep = night >= 7 ? 2 : night >= 5 ? 3 : 99;
+        var cw = new int[cols]; var rd = new int[rows];
+        for (int c = 0; c < cols; c++) cw[c] = 2 + (rng.Next(wide) == 0 ? 1 : 0);
+        for (int r = 0; r < rows; r++) rd[r] = rows == 2 ? 3 : 2 + (rng.Next(deep) == 0 ? 1 : 0);
+        while (cw.Sum() * rd.Sum() > 108)
         {
-            float x = -R(0, 6);
-            while (x < W)
+            int c = Array.FindIndex(cw, v => v > 2); if (c >= 0) { cw[c]--; continue; }
+            int r = Array.FindIndex(rd, v => v > 2); if (r < 0) break; rd[r]--;
+        }
+        Nx = cw.Sum(); Nz = rd.Sum();
+
+        cellX = new float[Nx]; var colOf = new int[Nx]; colX0 = new float[cols]; colX1 = new float[cols];
+        float x = Margin; int i = 0;
+        for (int c = 0; c < cols; c++)
+        {
+            if (c > 0) x += Margin * 2;
+            colX0[c] = x; for (int k = 0; k < cw[c]; k++, i++) { cellX[i] = x; colOf[i] = c; x += Cell; }
+            colX1[c] = x;
+        }
+        W = x + Margin;
+        cellZ = new float[Nz]; var rowOf = new int[Nz]; rowZ0 = new float[rows]; rowZ1 = new float[rows];
+        float z = Margin; int j = 0;
+        for (int r = 0; r < rows; r++)
+        {
+            if (r > 0) z += Margin * 2;
+            rowZ0[r] = z; for (int k = 0; k < rd[r]; k++, j++) { cellZ[j] = z; rowOf[j] = r; z += Cell; }
+            rowZ1[r] = z;
+        }
+        HouseD = z + Margin; D = HouseD + 1 + Garden;
+
+        // A museum always opens onto its entrance hall, behind the staff door.
+        var themes = (Museum ? MuseumThemes : Themes).OrderBy(_ => rng.Next()).ToList();
+        int hallCol = rng.Next(cols);
+        if (Museum) { var hall = MuseumThemes[0]; themes.Remove(hall); themes.Insert((rows - 1) * cols + hallCol < themes.Count ? (rows - 1) * cols + hallCol : 0, hall); }
+        for (int r = 0; r < rows; r++) for (int c = 0; c < cols; c++)
+        {
+            var t = themes[Rooms.Count % themes.Count];
+            Rooms.Add(new Room
             {
-                float len = R(6, 11), a = Math.Max(0, x), b = Math.Min(W, x + len), z1 = Math.Min(D, z + 1.47f);
-                if (b > a + .1f) Vis(Shape.Box, new((a + b) / 2, -.15f, (z + z1) / 2), new(b - a - .04f, .3f, z1 - z), Shade(0x6E4B35FF, R(.82f, 1.12f)));
-                x += len;
+                T = t, Name = Rooms.Count < themes.Count ? t.Name : (Museum ? "East " : "Small ") + t.Name, Col = c, Row = r, Front = r == rows - 1,
+                X0 = c == 0 ? 0 : ColStart(c) + Tw, X1 = c == cols - 1 ? W : ColEnd(c) - Tw,
+                Z0 = r == 0 ? 0 : RowStart(r) + Tw, Z1 = r == rows - 1 ? HouseD : RowEnd(r) - Tw,
+                Xi = Enumerable.Range(0, Nx).Where(q => colOf[q] == c).ToArray(), Zi = Enumerable.Range(0, Nz).Where(q => rowOf[q] == r).ToArray(),
+            });
+        }
+
+        // Open plan: every shared wall is knocked through, made a wide archway, or (sometimes) keeps a doorway lined up with an aisle.
+        for (int c = 1; c < cols; c++) for (int r = 0; r < rows; r++) Opening(false, ColStart(c), RowStart(r), RowEnd(r), rowZ0[r] + rng.Next(1, rd[r]) * Cell);
+        for (int r = 1; r < rows; r++) for (int c = 0; c < cols; c++) Opening(true, RowStart(r), ColStart(c), ColEnd(c), colX0[c] + rng.Next(1, cw[c]) * Cell);
+
+        // Two ways in from the garden: a letterbox in the front door and an open window in another front room.
+        var front = Rooms.Where(r => r.Front).OrderBy(r => Museum && r.Col == hallCol ? -1 : rng.Next()).ToList();
+        EntryRoom = front[0]; DoorX = colX0[EntryRoom.Col] + rng.Next(1, cw[EntryRoom.Col]) * Cell;
+        var wr = front[1]; WindowX = colX0[wr.Col] + rng.Next(1, cw[wr.Col]) * Cell;
+        float fz = HouseD + .5f;
+        holes.Add(new(true, fz, DoorX - 1.3f, DoorX + 1.3f, 4f, 5.3f)); decoHoles.Add(new(true, fz, DoorX - 2.9f, DoorX + 2.9f, 0, 12.3f));
+        holes.Add(new(true, fz, WindowX - 2f, WindowX + 2f, 6.5f, 8.8f)); decoHoles.Add(new(true, fz, WindowX - 2.4f, WindowX + 2.4f, 5.8f, 12.3f));
+        Entries.Add((new(DoorX, 4.6f, HouseD + 1.2f), Museum ? "MAIL SLOT" : "LETTERBOX")); Entries.Add((new(WindowX, 7.6f, HouseD + 1.2f), "OPEN WINDOW"));
+
+        // Round the side, another open window, in an aisle between two cells of an end room.
+        bool left = rng.Next(2) == 0; var ends = Rooms.Where(r => r.Col == (left ? 0 : cols - 1)).ToList(); var sr = ends[rng.Next(ends.Count)];
+        SideZ = rowZ0[sr.Row] + rng.Next(1, rd[sr.Row]) * Cell; SideAt = left ? -.5f : W + .5f; SideOut = left ? -1 : 1;
+        holes.Add(new(false, SideAt, SideZ - 2f, SideZ + 2f, 6.5f, 8.8f)); decoHoles.Add(new(false, SideAt, SideZ - 2.4f, SideZ + 2.4f, 5.8f, 12.3f));
+        Entries.Add((new(SideAt + SideOut * .7f, 7.6f, SideZ), "SIDE WINDOW"));
+        float sx = left ? 0 : W; entryKeep.Add(new(MathF.Min(sx, sx - SideOut * 4.5f), SideZ - 3.4f, MathF.Max(sx, sx - SideOut * 4.5f), SideZ + 3.4f, 0));
+        // Round the back: a back door with a cat flap propped open, or a loading-bay shutter that doesn't quite shut.
+        // The low sill keeps the vacuums in.
+        var backs = Rooms.Where(r => r.Row == 0).ToList(); var bk = backs[rng.Next(backs.Count)];
+        BackX = colX0[bk.Col] + rng.Next(1, cw[bk.Col]) * Cell;
+        if (Museum) { holes.Add(new(true, -.5f, BackX - 3.4f, BackX + 3.4f, .35f, 1.5f)); decoHoles.Add(new(true, -.5f, BackX - 4.4f, BackX + 4.4f, 0, 11.4f)); }
+        else { holes.Add(new(true, -.5f, BackX - .9f, BackX + .9f, .35f, 1.85f)); decoHoles.Add(new(true, -.5f, BackX - 2.9f, BackX + 2.9f, 0, 12.3f)); }
+        Entries.Add((new(BackX, 1.2f, -1.4f), Museum ? "LOADING BAY" : "CAT FLAP"));
+
+        // The vent goes against a side wall, in an aisle, away from doorways and (if there is a choice) not in the first room.
+        // Candidates are aisles against a side wall, or against the back wall, clear of doorways.
+        var cands = new List<(Room room, Vector3 pos, Vector3 n)>();
+        foreach (var room in Rooms)
+        {
+            if (Rooms.Count > 2 && room == EntryRoom) continue;
+            for (int side = -1; side <= 1; side += 2)
+            {
+                float at = side < 0 ? (room.Col == 0 ? -.5f : ColStart(room.Col)) : (room.Col == cols - 1 ? W + .5f : ColEnd(room.Col));
+                for (int k = 1; k < rd[room.Row]; k++)
+                {
+                    float vz = rowZ0[room.Row] + k * Cell;
+                    if (!HolesOn(false, at, false).Any(h => h.A0 < vz + 3.5f && h.A1 > vz - 3.5f))
+                        cands.Add((room, new(side < 0 ? room.X0 + 1.9f : room.X1 - 1.9f, 0, vz), new(-side, 0, 0)));
+                }
+            }
+            if (room.Row == 0) for (int k = 1; k < cw[room.Col]; k++)
+            {
+                float vx = colX0[room.Col] + k * Cell;
+                if (!HolesOn(true, -.5f, true).Any(h => h.A0 < vx + 3.5f && h.A1 > vx - 3.5f)) cands.Add((room, new(vx, 0, room.Z0 + 1.9f), Vector3.UnitZ));
             }
         }
-        Block(new(-5, -2, -5), new(W + 5, 0, D + 5), 0, visible: false);
-        Block(new(-1, 0, -1), new(0, 40, D + 1), 0, visible: false);
-        Block(new(W, 0, -1), new(W + 1, 40, D + 1), 0, visible: false);
-        Block(new(-1, 0, -1), new(W + 1, 40, 0), 0, visible: false);
-        Block(new(-1, 0, D), new(W + 1, 40, D + 1), 0, visible: false);
+        // In a big house, keep the vent towards the middle so no trip is too long.
+        var mid = new Vector3(W / 2, 0, HouseD / 2);
+        var near = cands.OrderBy(q => Vector3.Distance(q.pos, mid)).Take(Math.Max(1, cands.Count / 3)).ToList();
+        var v = near[rng.Next(near.Count)]; VentRoom = v.room; VentNormal = v.n; Vent = v.pos;
+    }
 
-        const uint paper = 0x3E5A5EFF, stripe = 0x476669FF, panel = 0x4B3328FF, trim = 0xA07B4AFF;
-        void Wall(bool alongX, float at, float outward, float len)
+    /// <summary>The wall from s to e (wall centre to wall centre) between two rooms.</summary>
+    void Opening(bool alongX, float at, float s, float e, float door)
+    {
+        int roll = rng.Next(100);
+        // Museum galleries are joined by tall, grand archways (and the odd colonnade where a wall is left out).
+        if (Museum) { if (roll < 25) { var o = new Hole(alongX, at, s, e, 0, 40); holes.Add(o); opens.Add(o); } else Doorway(alongX, at, s + 5f, e - 5f, 12f); return; }
+        if (roll < 50) { var h = new Hole(alongX, at, s, e, 0, 40); holes.Add(h); opens.Add(h); }
+        else if (roll < 85) Doorway(alongX, at, s + 2.2f, e - 2.2f, 10.5f);
+        else Doorway(alongX, at, door - 2.4f, door + 2.4f, 9);
+    }
+    void Doorway(bool alongX, float at, float a0, float a1, float top)
+    {
+        var h = new Hole(alongX, at, a0, a1, 0, top); holes.Add(h); doorways.Add(h);
+        // Wall decoration stops exactly at the frame's outer edge, so there's no slit where trim ends show.
+        decoHoles.Add(new(alongX, at, a0 - .3f, a1 + .3f, 0, top + .3f));
+    }
+    bool IsOpen(bool alongX, float at, float mid) => opens.Any(h => h.AlongX == alongX && MathF.Abs(h.At - at) < .01f && h.A0 < mid && h.A1 > mid);
+
+    List<Hole> HolesOn(bool alongX, float at, bool deco)
+    {
+        var l = holes.Where(h => h.AlongX == alongX && MathF.Abs(h.At - at) < .01f).ToList();
+        if (deco) l.AddRange(decoHoles.Where(h => h.AlongX == alongX && MathF.Abs(h.At - at) < .01f));
+        return l;
+    }
+
+    /// <summary>A wall rectangle minus any holes, as smaller rectangles.</summary>
+    static List<(float a0, float a1, float y0, float y1)> Cut(float a0, float a1, float y0, float y1, IReadOnlyList<Hole>? hs)
+    {
+        var res = new List<(float, float, float, float)>();
+        var hl = hs?.Where(h => h.A1 > a0 && h.A0 < a1 && h.Y1 > y0 && h.Y0 < y1).ToList() ?? new();
+        if (hl.Count == 0) { res.Add((a0, a1, y0, y1)); return res; }
+        var xs = new List<float> { a0, a1 };
+        foreach (var h in hl) { xs.Add(Math.Clamp(h.A0, a0, a1)); xs.Add(Math.Clamp(h.A1, a0, a1)); }
+        xs = xs.Distinct().OrderBy(q => q).ToList();
+        for (int i = 0; i + 1 < xs.Count; i++)
         {
-            void V(float along, float y, float off, float sa, float sy, float th, uint c, bool glow = false)
+            float s0 = xs[i], s1 = xs[i + 1], mid = (s0 + s1) / 2; if (s1 - s0 < .01f) continue;
+            float y = y0;
+            foreach (var h in hl.Where(h => h.A0 < mid && h.A1 > mid).OrderBy(h => h.Y0))
             {
-                float o = at - outward * off;
-                Vis(Shape.Box, alongX ? new(along, y, o) : new(o, y, along), alongX ? new(sa, sy, th) : new(th, sy, sa), c, glow);
+                if (h.Y0 > y) res.Add((s0, s1, y, h.Y0));
+                y = MathF.Max(y, h.Y1);
             }
-            V(len / 2, WallH / 2, -.3f, len, WallH, .6f, paper);
-            for (float a = 1; a < len; a += 2) V(a, 9, 0, .9f, 12, .04f, stripe);
-            V(len / 2, 1.6f, 0, len, 3.2f, .1f, panel);
-            for (float a = 1.5f; a < len; a += 3) V(a, 1.7f, .04f, 2.2f, 2, .06f, Shade(panel, 1.25f));
-            V(len / 2, 3.3f, .04f, len, .22f, .2f, trim);
-            V(len / 2, .2f, .04f, len, .4f, .2f, Shade(panel, .7f));
-            for (float a = 6.5f; a < len - 3; a += 10)
+            if (y < y1) res.Add((s0, s1, y, y1));
+        }
+        return res;
+    }
+
+    /// <summary>A flat piece laid on a wall face. Off is the distance of its centre in front of the face.</summary>
+    void Slab(bool alongX, float face, float inward, float a0, float a1, float y0, float y1, float off, float th, uint col, IReadOnlyList<Hole>? hs = null, bool glow = false)
+    {
+        float o = face + inward * off;
+        foreach (var (s0, s1, t0, t1) in Cut(a0, a1, y0, y1, hs))
+        {
+            var c = alongX ? new Vector3((s0 + s1) / 2, (t0 + t1) / 2, o) : new Vector3(o, (t0 + t1) / 2, (s0 + s1) / 2);
+            var sz = alongX ? new Vector3(s1 - s0, t1 - t0, th) : new Vector3(th, t1 - t0, s1 - s0);
+            Prims.Add(new Prim(Shape.Box, c, sz, col, glow));
+        }
+    }
+
+    void SolidWall(bool alongX, float at, float half, float a0, float a1)
+    {
+        foreach (var (s0, s1, t0, t1) in Cut(a0, a1, 0, 40, HolesOn(alongX, at, false)))
+            Block(alongX ? new(s0, t0, at - half) : new(at - half, t0, s0), alongX ? new(s1, t1, at + half) : new(at + half, t1, s1), 0, visible: false);
+    }
+
+    /// <summary>Lines the inside edges of a hole so you can't see into the wall.</summary>
+    /// <remarks>The lining stands a little proud of the cut edges (into the opening) and a little short of the wall faces,
+    /// so it never shares a plane with the wallpaper, door leaves or frames; shared planes flicker (z-fighting).</remarks>
+    void Reveal(Hole h, float thick, uint col)
+    {
+        const float In = .03f; float depth = thick + .1f; // pokes just past both wall faces, hiding every cut edge
+        void Bx(float a0, float a1, float y0, float y1) =>
+            Vis(Shape.Box, h.AlongX ? new((a0 + a1) / 2, (y0 + y1) / 2, h.At) : new(h.At, (y0 + y1) / 2, (a0 + a1) / 2), h.AlongX ? new(a1 - a0, y1 - y0, depth) : new(depth, y1 - y0, a1 - a0), col);
+        Bx(h.A0 - .08f, h.A0 + In, h.Y0, h.Y1); Bx(h.A1 - In, h.A1 + .08f, h.Y0, h.Y1); Bx(h.A0 - .08f, h.A1 + .08f, h.Y1 - In, h.Y1 + .08f);
+        if (h.Y0 > 0) Bx(h.A0 - .08f, h.A1 + .08f, h.Y0 - .08f, h.Y0 + In);
+    }
+
+    // ---- house ---------------------------------------------------------------------------
+    void BuildHouse()
+    {
+        // Floorboards run along X in staggered lengths, stained per room. Museum galleries get chequered marble instead.
+        foreach (var room in Rooms)
+        {
+            float rx0 = ColStart(room.Col), rx1 = ColEnd(room.Col), rz0 = RowStart(room.Row), rz1 = RowEnd(room.Row);
+            if (Museum)
             {
-                if (rng.Next(3) > 0)
-                {   // moonlit window
-                    V(a, 9.3f, .02f, 4.6f, 6.4f, .16f, 0xC9B08AFF);
-                    for (int i = -1; i <= 1; i += 2) for (int j = -1; j <= 1; j++)
-                        V(a + i * 1.05f, 9.3f + j * 2, .08f, 1.95f, 1.8f, .1f, 0x5F86B8FF, true);
+                const float T = 2.5f; uint light = 0x6E6A62FF;
+                for (float x = rx0; x < rx1 - .01f; x += T) for (float z = rz0; z < rz1 - .01f; z += T)
+                {
+                    float x1 = MathF.Min(rx1, x + T), z1 = MathF.Min(rz1, z + T); bool dark = ((int)MathF.Round(x / T) + (int)MathF.Round(z / T)) % 2 == 0;
+                    Vis(Shape.Box, new((x + x1) / 2, -.15f, (z + z1) / 2), new(x1 - x - .05f, .3f, z1 - z - .05f), Shade(dark ? Shade(room.T.Floor, .55f) : light, R(.95f, 1.04f)));
                 }
-                else
-                {   // small abstract painting: stacked colour bands
-                    V(a, 8.5f, .04f, 3.4f, 2.8f, .2f, 0xB98B3EFF);
-                    uint c = Pick(Cloths);
-                    for (int i = 0; i < 3; i++) V(a, 7.7f + i * .8f, .12f, 2.9f, .78f, .1f, Shade(c, .7f + i * .4f));
+                continue;
+            }
+            for (float z = rz0; z < rz1; z += 1.5f)
+            {
+                float x = rx0 - R(0, 6);
+                while (x < rx1)
+                {
+                    float len = R(6, 11), a = Math.Max(rx0, x), b = Math.Min(rx1, x + len), z1 = Math.Min(rz1, z + 1.47f);
+                    if (b > a + .1f && z1 > z + .05f) Vis(Shape.Box, new((a + b) / 2, -.15f, (z + z1) / 2), new(b - a - .04f, .3f, z1 - z), Shade(room.T.Floor, R(.82f, 1.12f)));
+                    x += len;
                 }
             }
         }
-        Wall(true, 0, -1, W); Wall(true, D, 1, W); Wall(false, 0, -1, D); Wall(false, W, 1, D);
+        // Ground, the edge of the grounds, then the house's four outside walls (with their ways in cut through).
+        Block(new(MinX - 5, -2, MinZ - 5), new(MaxX + 5, 0, D + 5), 0, visible: false);
+        Block(new(MinX - 1, 0, MinZ - 1), new(MinX, 40, D + 1), 0, visible: false);
+        Block(new(MaxX, 0, MinZ - 1), new(MaxX + 1, 40, D + 1), 0, visible: false);
+        Block(new(MinX - 1, 0, MinZ - 1), new(MaxX + 1, 40, MinZ), 0, visible: false);
+        Block(new(MinX - 1, 0, D), new(MaxX + 1, 40, D + 1), 0, visible: false);
+        SolidWall(true, HouseD + .5f, .5f, -1, W + 1);
+        SolidWall(true, -.5f, .5f, -1, W + 1);
+        SolidWall(false, -.5f, .5f, -1, HouseD + 1);
+        SolidWall(false, W + .5f, .5f, -1, HouseD + 1);
+        for (int c = 1; c < cols; c++) for (int r = 0; r < rows; r++)
+        {
+            SolidWall(false, ColStart(c), Tw, RowStart(r), RowEnd(r));
+            if (!IsOpen(false, ColStart(c), (RowStart(r) + RowEnd(r)) / 2)) Vis(Shape.Box, new(ColStart(c), WallH + .1f, (RowStart(r) + RowEnd(r)) / 2), new(.7f, .2f, RowEnd(r) - RowStart(r)), 0x4A3428FF);
+        }
+        for (int r = 1; r < rows; r++) for (int c = 0; c < cols; c++)
+        {
+            SolidWall(true, RowStart(r), Tw, ColStart(c), ColEnd(c));
+            if (!IsOpen(true, RowStart(r), (ColStart(c) + ColEnd(c)) / 2)) Vis(Shape.Box, new((ColStart(c) + ColEnd(c)) / 2, WallH + .1f, RowStart(r)), new(ColEnd(c) - ColStart(c), .2f, .7f), 0x4A3428FF);
+        }
+        // Where a wall was knocked through: timber posts where it met other walls, a beam overhead, and a strip where the floors meet.
+        var posts = new HashSet<(int, int)>();
+        foreach (var h in opens)
+        {
+            Vector3 P(float a) => h.AlongX ? new(a, 0, h.At) : new(h.At, 0, a);
+            foreach (var end in new[] { P(h.A0), P(h.A1) })
+                if (posts.Add(((int)MathF.Round(end.X * 10), (int)MathF.Round(end.Z * 10))))
+                {
+                    if (Museum)
+                    {   // a marble column on a square base
+                        Block(end + new Vector3(-.45f, 0, -.45f), end + new Vector3(.45f, WallH, .45f), 0, visible: false);
+                        Vis(Shape.Box, end + new Vector3(0, .4f, 0), new(1.3f, .8f, 1.3f), 0xB8B0A4FF);
+                        Vis(Shape.Cylinder, end + new Vector3(0, WallH / 2, 0), new(1f, WallH - 1.6f, 1f), 0xE4DED2FF);
+                        Vis(Shape.Box, end + new Vector3(0, WallH - .4f, 0), new(1.3f, .8f, 1.3f), 0xB8B0A4FF);
+                        continue;
+                    }
+                    Block(end + new Vector3(-.45f, 0, -.45f), end + new Vector3(.45f, WallH, .45f), 0x6A4A32FF);
+                    Vis(Shape.Box, end + new Vector3(0, .25f, 0), new(1.1f, .5f, 1.1f), 0x4A3428FF);
+                    Vis(Shape.Box, end + new Vector3(0, 3.3f, 0), new(1.05f, .27f, 1.05f), 0xA07B4AFF); // a touch taller than the wall trim, so their tops don't share a plane
+                }
+            var mid = P((h.A0 + h.A1) / 2); float len = h.A1 - h.A0;
+            Vis(Shape.Box, mid + new Vector3(0, WallH - .3f, 0), h.AlongX ? new(len, .6f, .6f) : new(.6f, .6f, len), Museum ? 0xB8B0A4FF : 0x6A4A32FF);
+            if (!Museum) Vis(Shape.Box, mid + new Vector3(0, -.14f, 0), h.AlongX ? new(len, .3f, .5f) : new(.5f, .3f, len), 0x4A3428FF);
+        }
 
-        int vz = rng.Next(1, Nz);
-        Vent = new(1.9f, 0, Margin + vz * Cell);
+        foreach (var room in Rooms)
+        {
+            int c = room.Col, r = room.Row;
+            var xc = room.Xi.Select(i => cellX[i] + Cell / 2).ToList(); var zc = room.Zi.Select(j => cellZ[j] + Cell / 2).ToList();
+            Face(false, room.X0, 1, c == 0 ? -.5f : ColStart(c), room.Z0, room.Z1, room.T, zc, c == 0);
+            Face(false, room.X1, -1, c == cols - 1 ? W + .5f : ColEnd(c), room.Z0, room.Z1, room.T, zc, c == cols - 1);
+            Face(true, room.Z0, 1, r == 0 ? -.5f : RowStart(r), room.X0, room.X1, room.T, xc, r == 0);
+            Face(true, room.Z1, -1, r == rows - 1 ? HouseD + .5f : RowEnd(r), room.X0, room.X1, room.T, xc, r == rows - 1);
+        }
+        foreach (var h in doorways)
+        {
+            for (int sgn = -1; sgn <= 1; sgn += 2)
+            {
+                // The frame laps a little into the opening so its edge never lines up with the cut wallpaper (which flickers).
+                float face = h.At + sgn * Tw; uint frame = Museum ? 0xD8D0C0FF : 0xA07B4AFF;
+                Slab(h.AlongX, face, sgn, h.A0 - .3f, h.A0 + .06f, 0, h.Y1 + .3f, .08f, .22f, frame);
+                Slab(h.AlongX, face, sgn, h.A1 - .06f, h.A1 + .3f, 0, h.Y1 + .3f, .08f, .22f, frame);
+                Slab(h.AlongX, face, sgn, h.A0 - .3f, h.A1 + .3f, h.Y1 - .06f, h.Y1 + .3f, .08f, .22f, frame);
+                if (Museum)
+                {   // pilasters either side and a keystone over the arch
+                    Slab(h.AlongX, face, sgn, h.A0 - 1.1f, h.A0 - .3f, 0, h.Y1 + .3f, .1f, .3f, 0xC8C0B0FF);
+                    Slab(h.AlongX, face, sgn, h.A1 + .3f, h.A1 + 1.1f, 0, h.Y1 + .3f, .1f, .3f, 0xC8C0B0FF);
+                    float m = (h.A0 + h.A1) / 2;
+                    Slab(h.AlongX, face, sgn, m - .6f, m + .6f, h.Y1 - .2f, h.Y1 + 1.1f, .14f, .36f, 0xE4DED2FF);
+                }
+            }
+            Reveal(h, Tw * 2, Museum ? 0xC8C0B0FF : 0x8A6A3FFF);
+        }
+
         Vis(Shape.Box, Vent + new Vector3(0, .03f, 0), new(3, .1f, 3), 0x2B2F33FF);
         for (int i = -3; i <= 3; i++) Vis(Shape.Box, Vent + new Vector3(i * .4f, .1f, 0), new(.12f, .1f, 2.6f), 0x8FF0C0FF, true);
         Lamps.Add(new Lamp { Pos = Vent + new Vector3(0, 1.4f, 0), Color = new(.25f, .9f, .6f), Radius = 8 });
     }
 
-    void BuildFurniture()
+    /// <summary>Wallpaper, panelling and either moonlit windows (outer walls) or paintings on one face of one room.</summary>
+    void Face(bool alongX, float face, float inward, float at, float a0, float a1, Theme th, IEnumerable<float> centres, bool outer)
     {
-        int divider = Nx >= 5 ? rng.Next(2, Nx - 1) : -1;
-        if (divider > 0)
+        var real = HolesOn(alongX, at, false); var deco = HolesOn(alongX, at, true);
+        void V(float b0, float b1, float y0, float y1, float off, float thk, uint c, bool glow = false) => Slab(alongX, face, inward, b0, b1, y0, y1, off, thk, c, deco, glow);
+        Slab(alongX, face, inward, a0, a1, 0, WallH, -.12f, .24f, th.Paper, real);
+        if (Museum) { MuseumFace(alongX, face, inward, a0, a1, th, centres, outer, deco, V); return; }
+        for (float a = a0 + 1; a < a1 - .45f; a += 2) V(a - .45f, a + .45f, 3.3f, WallH, 0, .04f, th.Stripe);
+        V(a0, a1, 0, 3.2f, 0, .1f, th.Panel);
+        for (float a = a0 + 1.5f; a < a1 - 1.1f; a += 3) V(a - 1.1f, a + 1.1f, .7f, 2.7f, .04f, .06f, Shade(th.Panel, 1.25f));
+        V(a0, a1, 3.19f, 3.41f, .04f, .2f, th.Trim);
+        V(a0, a1, 0, .4f, .04f, .2f, Shade(th.Panel, .7f));
+        foreach (float a in centres)
         {
-            float x = Margin + divider * Cell, z = 0;
-            for (int k = 1; k <= Nz; k++)
-            {
-                float end = k == Nz ? D : Margin + k * Cell - 2.7f;
-                Block(new(x - .25f, 0, z), new(x + .25f, 12, end), 0x3E5A5EFF);
-                Vis(Shape.Box, new(x, .2f, (z + end) / 2), new(.7f, .4f, end - z), 0x35241CFF);
-                Vis(Shape.Box, new(x, 12.1f, (z + end) / 2), new(.8f, .3f, end - z), 0xA07B4AFF);
-                z = Margin + k * Cell + 2.7f;
+            if (deco.Any(h => h.A1 > a - 2.5f && h.A0 < a + 2.5f && h.Y1 > 5.5f)) continue;
+            if (outer && rng.Next(3) > 0)
+            {   // moonlit window
+                Views.Add(new View { AlongX = alongX, Face = face, Inward = inward, A0 = a - 2.3f, A1 = a + 2.3f, Y0 = 6.1f, Window = true });
+                V(a - 2.3f, a + 2.3f, 6.1f, 12.5f, .02f, .16f, 0xC9B08AFF);
+                for (int i = -1; i <= 1; i += 2) for (int j = -1; j <= 1; j++)
+                    V(a + i * 1.05f - .975f, a + i * 1.05f + .975f, 9.3f + j * 2 - .9f, 9.3f + j * 2 + .9f, .08f, .1f, 0x5F86B8FF, true);
             }
-        }
-        // Every kind of furniture shows up before repeats are allowed.
-        var bag = new List<int>(); int lampsLeft = 8;
-        for (int i = 0; i < Nx; i++) for (int j = 0; j < Nz; j++)
-        {
-            if (bag.Count == 0) { bag.AddRange(new[] { 0, 0, 1, 1, 2, 3, 4, 5, 6 }); }
-            int bi = rng.Next(bag.Count), kind = bag[bi]; bag.RemoveAt(bi);
-            var c = new Vector3(Margin + (i + .5f) * Cell + R(-.3f, .3f), 0, Margin + (j + .5f) * Cell + R(-.3f, .3f));
-            bool turn = rng.Next(2) == 0;
-            bool lamp = lampsLeft > 0 && (i + j) % 2 == 0;
-            switch (kind)
-            {
-                case 0: Table(c, turn, lamp); break;
-                case 1: Bookcase(c, turn); break;
-                case 2: Clock(c); break;
-                case 3: Armchair(c, turn, lamp); break;
-                case 4: Crates(c); break;
-                case 5: Cabinet(c, turn); break;
-                default: Piano(c, turn, lamp); break;
-            }
-            if (lamp) lampsLeft--;
-            if (rng.Next(3) == 0)
-            {
-                float rx = Margin + i * Cell + 5 + R(-1, 1), rz = Margin + j * Cell;
-                if (rz < 3) rz = 3; uint col = Pick(Cloths);
-                float hx = R(2.5f, 3.6f), hz = R(1.6f, 2.2f);
-                Rugs.Add((rx - hx, rz - hz, rx + hx, rz + hz));
-                Vis(Shape.Box, new(rx, .02f, rz), new(hx * 2, .08f, hz * 2), Shade(col, .75f));
-                Vis(Shape.Box, new(rx, .05f, rz), new(hx * 2 - .5f, .08f, hz * 2 - .5f), 0xD8B878FF);
-                Vis(Shape.Box, new(rx, .08f, rz), new(hx * 2 - .8f, .08f, hz * 2 - .8f), col);
+            else if (outer || rng.Next(2) == 0)
+            {   // small abstract painting: stacked colour bands (hung after the furniture, if there's room)
+                float pa = a; uint c = Pick(Cloths);
+                Views.Add(new View { AlongX = alongX, Face = face, Inward = inward, A0 = a - 1.76f, A1 = a + 1.76f, Y0 = 7.1f, Draw = () =>
+                {
+                    V(pa - 1.76f, pa + 1.76f, 7.1f, 9.9f, .04f, .2f, 0xB98B3EFF); // edges clear of the wallpaper stripes
+                    for (int i = 0; i < 3; i++) V(pa - 1.45f, pa + 1.45f, 7.7f + i * .8f - .39f, 7.7f + i * .8f + .39f, .12f, .1f, Shade(c, .7f + i * .4f));
+                } });
             }
         }
     }
 
-    // Local (x,z) offsets are swapped when a piece is turned a quarter turn.
-    static Vector3 L(Vector3 c, bool t, float x, float y, float z) => c + (t ? new Vector3(z, y, x) : new Vector3(x, y, z));
-    void LB(Vector3 c, bool t, float x0, float y0, float z0, float x1, float y1, float z1, uint col, Surface s = Surface.Hard, bool glass = false) =>
-        Block(L(c, t, x0, y0, z0), L(c, t, x1, y1, z1), col, s, true, glass);
-    void Spot(Vector3 c, bool t, float x, float y, float z) => Spots.Add(L(c, t, x, y + .05f, z));
+    delegate void FaceSlab(float b0, float b1, float y0, float y1, float off, float thk, uint c, bool glow = false);
+
+    /// <summary>Gallery walls: plain paint above a dado, a picture rail, and big gilt-framed paintings with picture lights.</summary>
+    void MuseumFace(bool alongX, float face, float inward, float a0, float a1, Theme th, IEnumerable<float> centres, bool outer, List<Hole> deco, FaceSlab V)
+    {
+        V(a0, a1, 0, 3.6f, 0, .1f, th.Panel);
+        V(a0, a1, 3.55f, 3.8f, .04f, .2f, th.Trim);
+        V(a0, a1, 0, .5f, .04f, .2f, Shade(th.Panel, .6f));
+        V(a0, a1, 13.2f, 13.45f, .04f, .16f, th.Trim);
+        V(a0, a1, 14.3f, WallH - .03f, .02f, .3f, 0xD8D0C0FF); // cornice, just under the wall top
+        Vector3 At(float a, float y, float off) => alongX ? new(a, y, face + inward * off) : new(face + inward * off, y, a);
+        Vector3 Flat(float w, float h, float d) => alongX ? new(w, h, d) : new(d, h, w);
+        foreach (float a in centres)
+        {
+            if (deco.Any(h => h.A1 > a - 3.4f && h.A0 < a + 3.4f && h.Y1 > 5.5f)) continue;
+            if (outer && rng.Next(3) == 0)
+            {   // tall moonlit window
+                Views.Add(new View { AlongX = alongX, Face = face, Inward = inward, A0 = a - 2.4f, A1 = a + 2.4f, Y0 = 5.4f, Window = true });
+                V(a - 2.4f, a + 2.4f, 5.4f, 12.8f, .02f, .16f, 0xD8D0C0FF);
+                for (int i = -1; i <= 1; i += 2) for (int j = -1; j <= 1; j++)
+                    V(a + i * 1.05f - .975f, a + i * 1.05f + .975f, 9.1f + j * 2.3f - 1.05f, 9.1f + j * 2.3f + 1.05f, .08f, .1f, 0x5F86B8FF, true);
+                continue;
+            }
+            bool portrait = rng.Next(2) == 0; float hw = portrait ? 1.9f : 3f, y0 = 5.6f, y1 = portrait ? 11.2f : 10.2f;
+            // Hung after the exhibits are placed, if nothing tall ended up in front of it.
+            Views.Add(new View { AlongX = alongX, Face = face, Inward = inward, A0 = a - hw - .35f, A1 = a + hw + .35f, Y0 = y0 - .35f, Draw = () => Painting(a, portrait, hw, y0, y1) });
+        }
+        void Painting(float a, bool portrait, float hw, float y0, float y1)
+        {
+            V(a - hw - .35f, a + hw + .35f, y0 - .35f, y1 + .35f, .04f, .22f, 0xC8A040FF);   // gilt frame
+            V(a - hw - .12f, a + hw + .12f, y0 - .12f, y1 + .12f, .1f, .14f, 0x8A6A2AFF);
+            if (portrait)
+            {
+                V(a - hw, a + hw, y0, y1, .14f, .1f, Shade(Pick(Cloths), .45f));
+                Vis(Shape.Sphere, At(a, y0 + 1.5f, .2f), Flat(2.6f, 2.2f, .1f), Shade(Pick(Cloths), .9f));   // shoulders
+                Vis(Shape.Sphere, At(a, y0 + 3.3f, .22f), Flat(1.3f, 1.65f, .1f), 0xE8C8A8FF);               // face
+                Vis(Shape.Sphere, At(a, y0 + 3.9f, .21f), Flat(1.5f, 1f, .1f), Pick(new uint[] { 0x3A2418FF, 0x8A5A2AFF, 0xD8C890FF, 0x1A1A1AFF })); // hair
+            }
+            else
+            {   // landscape: sky, hills, a field, and a sun or moon
+                V(a - hw, a + hw, y0 + 2.4f, y1, .14f, .1f, Pick(new uint[] { 0x6A9AC8FF, 0xE0A070FF, 0x2A3A6AFF }));
+                V(a - hw, a + hw, y0 + 1.2f, y0 + 2.4f, .15f, .1f, Shade(0x4A7A4AFF, R(.8f, 1.2f)));
+                V(a - hw, a + hw, y0, y0 + 1.2f, .15f, .1f, Pick(new uint[] { 0xC8A850FF, 0x5A8A4AFF, 0x6A5A3AFF }));
+                Vis(Shape.Sphere, At(a + R(-hw + .8f, hw - .8f), y0 + 3.6f, .21f), Flat(.9f, .9f, .08f), 0xF8E8B0FF, true);
+            }
+            // brass picture light
+            Vis(Shape.Box, At(a, y1 + .75f, .5f), Flat(hw * 1.1f, .22f, .3f), 0xB98B3EFF);
+            Vis(Shape.Box, At(a, y1 + .6f, .55f), Flat(hw * 1.05f, .08f, .22f), 0xFFE0A0FF, true);
+        }
+    }
+
+    // ---- front of the house and garden -----------------------------------------------------
+    void BuildFront()
+    {
+        float F = HouseD + 1, I = HouseD, fz = HouseD + .5f, dx = DoorX, wx = WindowX;
+        var real = HolesOn(true, fz, false); var all = HolesOn(true, fz, true);
+        const uint brick = 0x6E3A2EFF, mortar = 0x4A2A24FF, stone = 0x8A8478FF, cream = 0xD8D0C0FF, door = 0x2F4A3AFF, brass = 0xE2B34CFF;
+        var et = EntryRoom.T;
+
+        // Brick facade.
+        Slab(true, F, 1, -1, W + 1, 0, 15.4f, -.12f, .24f, brick, real);
+        for (float y = 2.2f; y < 15; y += 1.1f) Slab(true, F, 1, -1.02f, W + 1.02f, y - .05f, y + .05f, .01f, .04f, mortar, all);
+        Slab(true, F, 1, -1.02f, W + 1.02f, 0, 1.1f, .06f, .16f, stone, all);
+        Slab(true, F, 1, -1.5f, W + 1.5f, 14.8f, 15.8f, .25f, .5f, 0x2E2630FF);
+        Vis(Shape.Box, new(W / 2, 15.5f, fz), new(W + 2.3f, .3f, 1.3f), 0x2E2630FF);
+        for (int i = 0; i < Nx; i++)
+        {
+            float a = cellX[i] + Cell / 2; if (all.Any(h => h.A1 > a - 2.6f && h.A0 < a + 2.6f && h.Y1 > 5.5f)) continue;
+            Slab(true, F, 1, a - 2.3f, a + 2.3f, 6.1f, 12.5f, .04f, .16f, cream);
+            for (int p = -1; p <= 1; p += 2) for (int q = -1; q <= 1; q++)
+                Slab(true, F, 1, a + p * 1.05f - .975f, a + p * 1.05f + .975f, 9.3f + q * 2 - .9f, 9.3f + q * 2 + .9f, .1f, .1f, 0x3E5578FF);
+            Slab(true, F, 1, a - 2.6f, a + 2.6f, 5.85f, 6.15f, .2f, .5f, stone);
+        }
+
+        // Front door, outside and in, with a letterbox big enough for a dust bunny.
+        void LetterboxTrim(float face, float inward)
+        {
+            Slab(true, face, inward, dx - 1.5f, dx + 1.5f, 5.25f, 5.5f, .14f, .08f, brass); Slab(true, face, inward, dx - 1.5f, dx + 1.5f, 3.8f, 4.05f, .14f, .08f, brass);
+            Slab(true, face, inward, dx - 1.5f, dx - 1.25f, 4.05f, 5.25f, .14f, .08f, brass); Slab(true, face, inward, dx + 1.25f, dx + 1.5f, 4.05f, 5.25f, .14f, .08f, brass);
+        }
+        void DoorLeaf(float face, float inward, float bottom, uint col, uint frame)
+        {
+            Slab(true, face, inward, dx - 2.5f, dx + 2.5f, bottom, 10, .04f, .16f, col, real);
+            foreach (var (a0, a1, y0, y1) in new[] { (dx - 1.9f, dx - .25f, 6f, 9.2f), (dx + .25f, dx + 1.9f, 6f, 9.2f), (dx - 1.9f, dx - .25f, bottom + .6f, 3.4f), (dx + .25f, dx + 1.9f, bottom + .6f, 3.4f) })
+                Slab(true, face, inward, a0, a1, y0, y1, .13f, .06f, Shade(col, 1.2f));
+            LetterboxTrim(face, inward);
+            Slab(true, face, inward, dx - 2.9f, dx - 2.5f, 0, 10.4f, .06f, .24f, frame); Slab(true, face, inward, dx + 2.5f, dx + 2.9f, 0, 10.4f, .06f, .24f, frame);
+            Slab(true, face, inward, dx - 2.9f, dx + 2.9f, 10, 10.4f, .06f, .24f, frame);
+            Vis(Shape.Sphere, new(dx + 2.1f, 4.65f, face + inward * .3f), new(.35f, .35f, .35f), brass);
+        }
+        DoorLeaf(F, 1, .35f, door, cream);
+        DoorLeaf(I, -1, 0, 0x5A3A28FF, et.Trim);
+        Slab(true, F, 1, dx - 2.5f, dx + 2.5f, 10.4f, 11.9f, .03f, .1f, 0xFFC97AFF, null, true);
+        Slab(true, F, 1, dx - 2.9f, dx + 2.9f, 11.9f, 12.3f, .06f, .24f, cream);
+        Reveal(real.First(h => h.Y0 < 5), 1, 0x9A7A3AFF);
+        Block(new(dx - 2.8f, 0, F), new(dx + 2.8f, .35f, F + 1.4f), stone);
+        // porch lamp
+        Vis(Shape.Box, new(dx + 3.5f, 9.75f, F + .8f), new(.8f, .2f, .8f), 0x2A2A2AFF);
+        Vis(Shape.Box, new(dx + 3.5f, 9.95f, F + .4f), new(.15f, .15f, .8f), 0x2A2A2AFF);
+        Vis(Shape.Box, new(dx + 3.5f, 9.15f, F + .8f), new(.55f, 1f, .55f), 0xFFD08AFF, true);
+        Lamps.Add(new Lamp { Pos = new(dx + 3.5f, 8.6f, F + 1.6f), Color = new(1.2f, .8f, .45f), Radius = 14 });
+
+        // The open window: raised sash, sills inside and out, a water butt to climb.
+        void Window(float face, float inward, uint frame)
+        {
+            Slab(true, face, inward, wx - 2.4f, wx - 1.95f, 6.2f, 12.2f, .04f, .2f, frame); Slab(true, face, inward, wx + 1.95f, wx + 2.4f, 6.2f, 12.2f, .04f, .2f, frame);
+            Slab(true, face, inward, wx - 2.4f, wx + 2.4f, 11.8f, 12.2f, .04f, .2f, frame);
+            Slab(true, face, inward, wx - 2f, wx + 2f, 8.75f, 9.15f, .04f, .14f, frame);
+            Slab(true, face, inward, wx - .05f, wx + .05f, 9.15f, 11.8f, .04f, .1f, frame);
+            for (int p = -1; p <= 1; p += 2) Slab(true, face, inward, wx + p - .95f, wx + p + .95f, 9.15f, 11.8f, 0, .06f, 0x5F86B8FF, null, true);
+        }
+        Window(F, 1, cream); Window(I, -1, et.Trim);
+        Reveal(real.First(h => h.Y0 > 5), 1, cream);
+        Vis(Shape.Box, new(wx, 6.325f, F + .35f), new(5.2f, .35f, .7f), stone); // just for show: a solid ledge would stop a climb dead underneath it
+        Block(new(wx - 2.6f, 6.15f, I - .7f), new(wx + 2.6f, 6.5f, I), 0x8E5A34FF);
+        Block(new(wx - 1.2f, 0, F + .1f), new(wx + 1.2f, 3.6f, F + 2.5f), 0, visible: false);
+        Vis(Shape.Cylinder, new(wx, 1.8f, F + 1.3f), new(2.4f, 3.6f, 2.4f), 0x3B5A40FF, taper: .92f);
+        Vis(Shape.Cylinder, new(wx, 3.65f, F + 1.3f), new(2.4f, .14f, 2.4f), 0x2E4632FF);
+        for (int k = 0; k < 2; k++) Vis(Shape.Torus, new(wx, .8f + k * 2, F + 1.3f), new(2.42f, .12f, 2.42f), 0x2A2A2AFF);
+
+        // Garden: lawn, path, mat, pots, milk, hedges, fence, gnome.
+        for (float x = -1; x < W + 1; x += 2.5f) for (float z = F; z < D; z += 2.5f)
+        {
+            float x1 = Math.Min(W + 1, x + 2.5f), z1 = Math.Min(D, z + 2.5f);
+            Vis(Shape.Box, new((x + x1) / 2, -.15f, (z + z1) / 2), new(x1 - x, .3f, z1 - z), Shade(0x2F4A2CFF, R(.92f, 1.06f)));
+        }
+        for (float z = F + 1.6f; z < D - .6f; z += 1.6f) Vis(Shape.Box, new(dx + R(-.15f, .15f), -.08f, z + .7f), new(3.4f, .3f, 1.4f), Shade(stone, R(.85f, 1.1f)));
+        Rugs.Add((dx - 1.6f, F + 1.7f, dx + 1.6f, F + 2.9f));
+        Vis(Shape.Box, new(dx, .1f, F + 2.3f), new(3.2f, .06f, 1.2f), 0x7A5A34FF); Vis(Shape.Box, new(dx, .12f, F + 2.3f), new(2.8f, .06f, .8f), 0x9A7444FF);
+        for (int s = -1; s <= 1; s += 2)
+        {
+            var p = new Vector3(dx + s * 4.3f, 0, F + 1.4f);
+            Block(p - new Vector3(.8f, 0, .8f), p + new Vector3(.8f, 1.5f, .8f), 0, visible: false);
+            Vis(Shape.Cylinder, p + new Vector3(0, .75f, 0), new(1.5f, 1.5f, 1.5f), 0xB0603AFF, taper: 1.15f);
+            Vis(Shape.Sphere, p + new Vector3(0, 1.9f, 0), new(1.5f, 1.2f, 1.5f), 0x3F6A35FF);
+            for (int k = 0; k < 4; k++) { float a = k * 1.7f + s; Vis(Shape.Sphere, p + new Vector3(MathF.Sin(a) * .5f, 2.35f, MathF.Cos(a) * .5f), new(.3f, .3f, .3f), Pick(new uint[] { 0xE0607AFF, 0xF2D25AFF, 0xC08AE0FF })); }
+        }
+        for (int k = 0; k < 2; k++) Vis(Shape.Cylinder, new(dx + 1.9f + k * .45f, .9f, F + .6f), new(.38f, 1.1f, .38f), 0xF2F2EAFF, taper: .7f);
+        for (int s = 0; s < 2; s++)
+        {
+            // Hedges run the length of the grounds, down both sides from the front fence to the back hedge.
+            float x0 = s == 0 ? MinX : MaxX - 1.4f;
+            Block(new(x0, 0, MinZ + 1.4f), new(x0 + 1.4f, 3, D), 0x2B4A2AFF);
+            for (float z = MinZ + 2.2f; z < D; z += 1.5f) Vis(Shape.Sphere, new(x0 + .7f, 3, z), new(1.6f, 1.1f, 1.7f), Shade(0x2B4A2AFF, R(.9f, 1.2f)));
+        }
+        for (float x = MinX + 1.6f; x < MaxX - 1.4f; x += 1.6f) Vis(Shape.Box, new(x, 1.4f, D - .3f), new(.25f, 2.8f, .25f), cream);
+        for (int k = 0; k < 2; k++) Vis(Shape.Box, new(W / 2, 1 + k * 1.2f, D - .3f), new(MaxX - MinX - 2.8f, .2f, .12f), cream);
+        for (int tries = 0; tries < 10; tries++)
+        {
+            var g = new Vector3(R(MinX + 3, MaxX - 3), 0, R(F + 5, D - 3));
+            if (MathF.Abs(g.X - dx) < 3.5f || MathF.Abs(g.X - wx) < 3) continue;
+            Block(g - new Vector3(.45f, 0, .45f), g + new Vector3(.45f, 2.4f, .45f), 0, visible: false);
+            Vis(Shape.Cylinder, g + new Vector3(0, .5f, 0), new(.9f, 1, .9f), 0x3A5A9AFF, taper: .8f);
+            Vis(Shape.Sphere, g + new Vector3(0, 1.25f, 0), new(.6f, .6f, .6f), 0xF0C8A8FF);
+            Vis(Shape.Sphere, g + new Vector3(0, 1.05f, .18f), new(.5f, .55f, .35f), 0xF4F0E8FF);
+            Vis(Shape.Cylinder, g + new Vector3(0, 1.95f, 0), new(.7f, 1.1f, .7f), 0xC83A3AFF, taper: .02f);
+            break;
+        }
+        Start = new(dx + R(-1, 1), .1f, D - 6);
+    }
+
+    // ---- front of the museum and its plaza --------------------------------------------------
+    // Same ways in as the house (a slot in the staff door, an open window with something to climb), dressed as a museum.
+    void BuildMuseumFront()
+    {
+        float F = HouseD + 1, I = HouseD, fz = HouseD + .5f, dx = DoorX, wx = WindowX;
+        var real = HolesOn(true, fz, false); var all = HolesOn(true, fz, true);
+        const uint stone = 0xB8AE9CFF, joint = 0x948A7AFF, pale = 0xD8D0C0FF, dark = 0x7A7266FF, bronze = 0x4A3A22FF, brass = 0xE2B34CFF;
+        var et = EntryRoom.T;
+
+        // Dressed stone facade, a deep cornice and pilasters between the windows.
+        Slab(true, F, 1, -1, W + 1, 0, 15.4f, -.12f, .24f, stone, real);
+        for (float y = 1.8f; y < 14; y += 1.6f) Slab(true, F, 1, -1.02f, W + 1.02f, y - .04f, y + .04f, .01f, .04f, joint, all);
+        Slab(true, F, 1, -1.02f, W + 1.02f, 0, 1.4f, .1f, .24f, dark, all);
+        Slab(true, F, 1, -1.02f, W + 1.02f, 13.4f, 14.6f, .1f, .3f, pale, all);                     // frieze
+        Slab(true, F, 1, -1.8f, W + 1.8f, 14.6f, 15.9f, .4f, .8f, pale);                  // cornice
+        Vis(Shape.Box, new(W / 2, 15.6f, fz), new(W + 2.3f, .6f, 1.3f), pale);
+        for (int i = 0; i <= Nx; i++)
+        {
+            float a = i == Nx ? cellX[Nx - 1] + Cell : cellX[i];
+            if (all.Any(h => h.A1 > a - 1.2f && h.A0 < a + 1.2f)) continue;
+            Slab(true, F, 1, a - .7f, a + .7f, 1.45f, 13.35f, .2f, .4f, pale); // shaft tucked inside its base and capital
+            Slab(true, F, 1, a - .9f, a + .9f, 12.8f, 13.4f, .3f, .5f, stone);
+            Slab(true, F, 1, a - .9f, a + .9f, 1.4f, 2f, .3f, .5f, stone);
+        }
+        for (int i = 0; i < Nx; i++)
+        {
+            float a = cellX[i] + Cell / 2; if (all.Any(h => h.A1 > a - 3.4f && h.A0 < a + 3.4f && h.Y1 > 5.5f)) continue;
+            Slab(true, F, 1, a - 2.1f, a + 2.1f, 5.4f, 12.2f, .04f, .16f, pale);
+            for (int p = -1; p <= 1; p += 2) for (int q = -1; q <= 1; q++)
+                Slab(true, F, 1, a + p * .95f - .85f, a + p * .95f + .85f, 8.8f + q * 2.1f - .95f, 8.8f + q * 2.1f + .95f, .1f, .1f, 0x3E5578FF);
+            Slab(true, F, 1, a - 2.4f, a + 2.4f, 5.1f, 5.4f, .2f, .5f, stone);
+            Slab(true, F, 1, a - 2.4f, a + 2.4f, 12.2f, 12.6f, .2f, .5f, stone);
+        }
+        // A stepped pediment over the entrance, with a brass name plaque.
+        for (int k = 0; k < 4; k++) Vis(Shape.Box, new(dx, 16.2f + k * .7f, fz + .1f), new(16 - k * 4, .7f, 1.5f), k % 2 == 0 ? pale : stone);
+        Slab(true, F, 1, dx - 3.6f, dx + 3.6f, 13.6f, 14.4f, .45f, .1f, brass);
+        Slab(true, F, 1, dx - 3.3f, dx + 3.3f, 13.75f, 14.25f, .5f, .06f, 0x3A2A1AFF);
+        // Exhibition banners hanging either side of the door.
+        uint[] bannerCols = { 0x9C2F3AFF, 0x2F4E8AFF, 0x3F6E52FF };
+        for (int s = -1; s <= 1; s += 2)
+        {
+            float bx = dx + s * 6.2f; if (all.Any(h => h.A1 > bx - 1.4f && h.A0 < bx + 1.4f && h.Y0 > 4)) continue;
+            uint bc = Pick(bannerCols);
+            Slab(true, F, 1, bx - 1.1f, bx + 1.1f, 5.5f, 12.6f, .45f, .08f, bc);
+            Slab(true, F, 1, bx - .7f, bx + .7f, 9.2f, 11.6f, .5f, .04f, brass);
+            Slab(true, F, 1, bx - 1.3f, bx + 1.3f, 12.6f, 12.8f, .45f, .14f, 0x2A2A2AFF);
+        }
+
+        // Bronze staff door with a mail slot, both faces.
+        void SlotTrim(float face, float inward)
+        {
+            Slab(true, face, inward, dx - 1.5f, dx + 1.5f, 5.25f, 5.5f, .14f, .08f, brass); Slab(true, face, inward, dx - 1.5f, dx + 1.5f, 3.8f, 4.05f, .14f, .08f, brass);
+            Slab(true, face, inward, dx - 1.5f, dx - 1.25f, 4.05f, 5.25f, .14f, .08f, brass); Slab(true, face, inward, dx + 1.25f, dx + 1.5f, 4.05f, 5.25f, .14f, .08f, brass);
+        }
+        void Leaf(float face, float inward, float bottom, uint col, uint frame)
+        {
+            Slab(true, face, inward, dx - 2.5f, dx + 2.5f, bottom, 10, .04f, .16f, col, real);
+            for (int k = 0; k < 4; k++) Slab(true, face, inward, dx - 2.3f, dx + 2.3f, bottom + .9f + k * 2.3f, bottom + 1.05f + k * 2.3f, .12f, .05f, Shade(col, 1.4f), real);
+            Slab(true, face, inward, dx - .06f, dx + .06f, bottom, 10, .16f, .08f, Shade(col, .6f));
+            SlotTrim(face, inward);
+            Slab(true, face, inward, dx - 2.9f, dx - 2.5f, 0, 10.4f, .06f, .24f, frame); Slab(true, face, inward, dx + 2.5f, dx + 2.9f, 0, 10.4f, .06f, .24f, frame);
+            Slab(true, face, inward, dx - 2.9f, dx + 2.9f, 10, 10.4f, .06f, .24f, frame);
+            for (int s = -1; s <= 1; s += 2) Vis(Shape.Box, new(dx + s * .5f, 6.8f, face + inward * .3f), new(.14f, 1.6f, .2f), brass);
+        }
+        Leaf(F, 1, .35f, bronze, pale);
+        Leaf(I, -1, 0, 0x3A3A40FF, et.Trim);
+        Slab(true, F, 1, dx - 2.5f, dx + 2.5f, 10.4f, 11.9f, .03f, .1f, 0xFFD8A0FF, null, true);
+        Slab(true, F, 1, dx - 2.9f, dx + 2.9f, 11.9f, 12.3f, .06f, .24f, pale);
+        Reveal(real.First(h => h.Y0 < 5), 1, 0x9A7A3AFF);
+        // Broad entrance steps.
+        Block(new(dx - 5.5f, 0, F), new(dx + 5.5f, .35f, F + 2.2f), stone);
+        Block(new(dx - 4.5f, .35f, F), new(dx + 4.5f, .7f, F + 1.1f), pale);
+
+        // Open window: sash, sills inside and out, and a stone urn below it to climb.
+        void Window(float face, float inward, uint frame)
+        {
+            Slab(true, face, inward, wx - 2.4f, wx - 1.95f, 6.2f, 12.2f, .04f, .2f, frame); Slab(true, face, inward, wx + 1.95f, wx + 2.4f, 6.2f, 12.2f, .04f, .2f, frame);
+            Slab(true, face, inward, wx - 2.4f, wx + 2.4f, 11.8f, 12.2f, .04f, .2f, frame);
+            Slab(true, face, inward, wx - 2f, wx + 2f, 8.75f, 9.15f, .04f, .14f, frame);
+            Slab(true, face, inward, wx - .05f, wx + .05f, 9.15f, 11.8f, .04f, .1f, frame);
+            for (int p = -1; p <= 1; p += 2) Slab(true, face, inward, wx + p - .95f, wx + p + .95f, 9.15f, 11.8f, 0, .06f, 0x5F86B8FF, null, true);
+        }
+        Window(F, 1, pale); Window(I, -1, et.Trim);
+        Reveal(real.First(h => h.Y0 > 5), 1, pale);
+        Vis(Shape.Box, new(wx, 6.325f, F + .35f), new(5.2f, .35f, .7f), stone); // just for show: a solid ledge would stop a climb dead underneath it
+        Block(new(wx - 2.6f, 6.15f, I - .7f), new(wx + 2.6f, 6.5f, I), 0x8A8478FF);
+        Block(new(wx - 1.2f, 0, F + .1f), new(wx + 1.2f, 3.6f, F + 2.5f), 0, visible: false);
+        Vis(Shape.Box, new(wx, .4f, F + 1.3f), new(2.2f, .8f, 2.2f), dark);
+        Vis(Shape.Cylinder, new(wx, 2.1f, F + 1.3f), new(2.4f, 2.6f, 2.4f), stone, taper: 1.3f);
+        Vis(Shape.Torus, new(wx, 3.45f, F + 1.3f), new(2.5f, .2f, 2.5f), pale);
+        Vis(Shape.Cylinder, new(wx, 3.5f, F + 1.3f), new(2.2f, .1f, 2.2f), 0x3A2A1EFF);
+
+        // The plaza: paving, a wide path, lamp posts, a stone balustrade each side and iron railings at the front.
+        for (float x = -1; x < W + 1; x += 3f) for (float z = F; z < D; z += 3f)
+        {
+            float x1 = Math.Min(W + 1, x + 3f), z1 = Math.Min(D, z + 3f);
+            Vis(Shape.Box, new((x + x1) / 2, -.15f, (z + z1) / 2), new(x1 - x - .06f, .3f, z1 - z - .06f), Shade(0x46423EFF, R(.88f, 1.08f)));
+        }
+        Vis(Shape.Box, new(dx, -.06f, (F + D) / 2), new(6.5f, .3f, D - F), 0x5E5A54FF);
+        Rugs.Add((dx - 1.6f, F + 2.3f, dx + 1.6f, F + 3.5f));
+        Vis(Shape.Box, new(dx, .14f, F + 2.9f), new(3.2f, .06f, 1.2f), 0x7A2A2AFF); Vis(Shape.Box, new(dx, .16f, F + 2.9f), new(2.8f, .06f, .8f), 0x9A3A3AFF);
+        for (int s = -1; s <= 1; s += 2)
+        {
+            var lp = new Vector3(dx + s * 5.2f, 0, F + 4.5f);
+            Block(lp - new Vector3(.35f, 0, .35f), lp + new Vector3(.35f, 7.4f, .35f), 0, visible: false);
+            Vis(Shape.Box, lp + new Vector3(0, .5f, 0), new(1f, 1f, 1f), 0x2A2A2AFF);
+            Vis(Shape.Cylinder, lp + new Vector3(0, 4, 0), new(.3f, 7, .3f), 0x2A2A2AFF);
+            Vis(Shape.Box, lp + new Vector3(0, 7.8f, 0), new(.9f, 1.1f, .9f), 0xFFD08AFF, true);
+            Vis(Shape.Box, lp + new Vector3(0, 8.45f, 0), new(1.2f, .2f, 1.2f), 0x2A2A2AFF);
+            Lamps.Add(new Lamp { Pos = lp + new Vector3(0, 7.6f, 0), Color = new(1.1f, .85f, .55f), Radius = 13 });
+        }
+        for (int s = 0; s < 2; s++)
+        {
+            // A balustrade runs the length of the grounds, down both sides from the railings to the back.
+            float x0 = s == 0 ? MinX : MaxX - 1.4f, z0 = MinZ + 1.4f;
+            Block(new(x0, 0, z0), new(x0 + 1.4f, 3, D), 0, visible: false);
+            Vis(Shape.Box, new(x0 + .7f, .3f, (z0 + D) / 2), new(1.4f, .6f, D - z0), dark);
+            Vis(Shape.Box, new(x0 + .7f, 2.8f, (z0 + D) / 2), new(1.5f, .4f, D - z0), pale);
+            for (float z = z0 + .6f; z < D - .3f; z += .9f) Vis(Shape.Cylinder, new(x0 + .7f, 1.6f, z), new(.55f, 2f, .55f), stone, taper: .7f);
+        }
+        for (float x = MinX + 1.6f; x < MaxX - 1.4f; x += .8f) { Vis(Shape.Box, new(x, 1.5f, D - .3f), new(.12f, 3f, .12f), 0x1E1E22FF); Vis(Shape.Box, new(x, 3.1f, D - .3f), new(.22f, .3f, .22f), 0x8A7A3AFF); }
+        for (int k = 0; k < 2; k++) Vis(Shape.Box, new(W / 2, .4f + k * 2.2f, D - .3f), new(MaxX - MinX - 2.8f, .14f, .1f), 0x1E1E22FF);
+        Start = new(dx + R(-1, 1), .1f, D - 6);
+    }
+
+    // ---- round the side and back -----------------------------------------------------------
+    /// <summary>The house's other three outside walls, the yard that wraps round them, and the two ways in round there:
+    /// an open side window with something to climb, and a cat flap in the back door (a loading-bay shutter at the museum).</summary>
+    void BuildGrounds()
+    {
+        bool m = Museum;
+        uint wallC = m ? 0xB8AE9CFF : 0x6E3A2EFF, lineC = m ? 0x948A7AFF : 0x4A2A24FF, baseC = m ? 0x7A7266FF : 0x8A8478FF, pale = 0xD8D0C0FF,
+             top = m ? pale : 0x2E2630FF, stone = m ? 0xB8AE9CFF : 0x8A8478FF;
+        float corn = m ? .8f : .5f, cornIn = m ? .4f : .25f, cornY0 = m ? 14.6f : 14.8f, cornY1 = m ? 15.9f : 15.8f, capY = m ? 15.6f : 15.5f, capH = m ? .6f : .3f;
+
+        // Facades: (wall, outer face, which way is out, span along it, window centres). The side walls stop where the front
+        // and back facades begin, so no two faces share a plane at the corners.
+        var walls = new (bool alongX, float at, float face, float o, float a0, float a1, IEnumerable<float> centres, float c0, float c1)[]
+        {
+            (true, -.5f, -1, -1, -1, W + 1, cellX.Select(x => x + Cell / 2), -1 - corn, W + 1 + corn),
+            (false, -.5f, -1, -1, -.76f, HouseD + .76f, cellZ.Select(z => z + Cell / 2), -1, HouseD + 1),
+            (false, W + .5f, W + 1, 1, -.76f, HouseD + .76f, cellZ.Select(z => z + Cell / 2), -1, HouseD + 1),
+        };
+        foreach (var (ax, at, face, o, w0, w1, centres, c0, c1) in walls)
+        {
+            var real = HolesOn(ax, at, false); var all = HolesOn(ax, at, true);
+            void S(float b0, float b1, float y0, float y1, float off, float th, uint c, bool glow = false) => Slab(ax, face, o, b0, b1, y0, y1, off, th, c, all, glow);
+            Slab(ax, face, o, w0, w1, 0, 15.4f, -.12f, .24f, wallC, real);
+            // Bands on the back wall run a hair past its ends, so their ends never sit flush with the brickwork's.
+            float a0 = ax ? w0 - .02f : w0, a1 = ax ? w1 + .02f : w1;
+            if (m)
+            {
+                for (float y = 1.8f; y < 14; y += 1.6f) S(a0, a1, y - .04f, y + .04f, .01f, .04f, lineC);
+                S(a0, a1, 0, 1.4f, .1f, .24f, baseC);
+                S(a0, a1, 13.4f, 14.6f, .1f, .3f, pale);
+            }
+            else
+            {
+                for (float y = 2.2f; y < 15; y += 1.1f) S(a0, a1, y - .05f, y + .05f, .01f, .04f, lineC);
+                S(a0, a1, 0, 1.1f, .06f, .16f, baseC);
+            }
+            Slab(ax, face, o, c0, c1, cornY0, cornY1, cornIn, corn, top);
+            foreach (float a in centres)
+            {
+                if (all.Any(h => h.A1 > a - 3f && h.A0 < a + 3f && h.Y1 > 5.5f)) continue;
+                if (m)
+                {
+                    S(a - 2.1f, a + 2.1f, 5.4f, 12.2f, .04f, .16f, pale);
+                    for (int p = -1; p <= 1; p += 2) for (int q = -1; q <= 1; q++)
+                        S(a + p * .95f - .85f, a + p * .95f + .85f, 8.8f + q * 2.1f - .95f, 8.8f + q * 2.1f + .95f, .1f, .1f, 0x3E5578FF);
+                    S(a - 2.4f, a + 2.4f, 5.1f, 5.4f, .2f, .5f, stone);
+                    S(a - 2.4f, a + 2.4f, 12.2f, 12.6f, .2f, .5f, stone);
+                }
+                else
+                {
+                    S(a - 2.3f, a + 2.3f, 6.1f, 12.5f, .04f, .16f, pale);
+                    for (int p = -1; p <= 1; p += 2) for (int q = -1; q <= 1; q++)
+                        S(a + p * 1.05f - .975f, a + p * 1.05f + .975f, 9.3f + q * 2 - .9f, 9.3f + q * 2 + .9f, .1f, .1f, 0x3E5578FF);
+                    S(a - 2.6f, a + 2.6f, 5.85f, 6.15f, .2f, .5f, stone);
+                }
+            }
+        }
+        // Wall tops: the front one already spans the corners, so the back one does too and the sides fit between.
+        Vis(Shape.Box, new(W / 2, capY, -.5f), new(W + 2.3f, capH, 1.3f), top);
+        foreach (float x in new[] { -.5f, W + .5f }) Vis(Shape.Box, new(x, capY, HouseD / 2), new(1.3f, capH, HouseD - .3f), top);
+
+        // ---- the open side window ----
+        var sideRoom = RoomAt(new(SideAt - SideOut * 2, 0, SideZ))!;
+        float sOut = SideAt + SideOut * .5f, sIn = SideAt - SideOut * .5f, sz = SideZ;
+        void Sash(float face, float inward, uint frame)
+        {
+            void S(float b0, float b1, float y0, float y1, float off, float th, bool glow = false) => Slab(false, face, inward, b0, b1, y0, y1, off, th, glow ? 0x5F86B8FF : frame, null, glow);
+            S(sz - 2.4f, sz - 1.95f, 6.2f, 12.2f, .04f, .2f); S(sz + 1.95f, sz + 2.4f, 6.2f, 12.2f, .04f, .2f);
+            S(sz - 2.4f, sz + 2.4f, 11.8f, 12.2f, .04f, .2f);
+            S(sz - 2f, sz + 2f, 8.75f, 9.15f, .04f, .14f);
+            S(sz - .05f, sz + .05f, 9.15f, 11.8f, .04f, .1f);
+            for (int p = -1; p <= 1; p += 2) S(sz + p - .95f, sz + p + .95f, 9.15f, 11.8f, 0, .06f, true);
+        }
+        Sash(sOut, SideOut, pale); Sash(sIn, -SideOut, sideRoom.T.Trim);
+        Reveal(HolesOn(false, SideAt, false).First(h => h.Y0 > 5), 1, pale);
+        Vector3 Out(float d, float y, float a) => new(sOut + SideOut * d, y, a);   // d metres out from the side wall
+        Vector3 Lo(Vector3 a, Vector3 b) => Vector3.Min(a, b); Vector3 Hi(Vector3 a, Vector3 b) => Vector3.Max(a, b);
+        Vis(Shape.Box, Out(.35f, 6.325f, sz), new(.7f, .35f, 5.2f), stone); // just for show, like the front sills
+        var inA = new Vector3(sIn, 6.15f, sz - 2.6f); var inB = new Vector3(sIn - SideOut * .7f, 6.5f, sz + 2.6f);
+        Block(Lo(inA, inB), Hi(inA, inB), m ? 0x8A8478FF : 0x8E5A34FF);
+        if (m)
+        {   // a couple of packing crates left out by the delivery door
+            Block(Lo(Out(.1f, 0, sz - 1.3f), Out(2.7f, 2.4f, sz + 1.3f)), Hi(Out(.1f, 0, sz - 1.3f), Out(2.7f, 2.4f, sz + 1.3f)), 0x9A7A4AFF);
+            Block(Lo(Out(.45f, 2.4f, sz - .9f), Out(2.25f, 3.6f, sz + .9f)), Hi(Out(.45f, 2.4f, sz - .9f), Out(2.25f, 3.6f, sz + .9f)), 0x8A6A3AFF);
+            for (int k = -1; k <= 1; k += 2) Vis(Shape.Box, Out(1.4f, 1.2f, sz + k * 1.31f), new(2.2f, .3f, .04f), 0x6A4A2AFF);
+        }
+        else
+        {   // a wheelie bin
+            Block(Lo(Out(.2f, 0, sz - 1.1f), Out(2.4f, 3.6f, sz + 1.1f)), Hi(Out(.2f, 0, sz - 1.1f), Out(2.4f, 3.6f, sz + 1.1f)), 0, visible: false);
+            Vis(Shape.Box, Out(1.3f, 1.7f, sz), new(2f, 3.3f, 2f), 0x2E4A3AFF, taper: .9f);
+            Vis(Shape.Box, Out(1.25f, 3.45f, sz), new(2.3f, .3f, 2.3f), 0x243C2EFF);
+            for (int k = -1; k <= 1; k += 2) Vis(Shape.Cylinder, Out(.5f, .4f, sz + k * .95f), new(.8f, .25f, .8f), 0x1A1A1AFF, rot: new(0, 0, 90));
+        }
+
+        // ---- round the back ----
+        var backRoom = RoomAt(new(BackX, 0, 2))!; float bx = BackX, BO = -1, BI = 0;
+        var bReal = HolesOn(true, -.5f, false); var flap = bReal.First(h => h.Y1 < 3);
+        if (m)
+        {   // a roller shutter that stops just short of the sill
+            const uint grey = 0x6A6E72FF, yellow = 0xD8B030FF;
+            foreach (var (face, inward) in new[] { (BO, -1f), (BI, 1f) })
+            {
+                Slab(true, face, inward, bx - 3.4f, bx + 3.4f, 1.5f, 10.4f, .04f, .12f, grey);
+                for (float y = 2f; y < 10.3f; y += .6f) Slab(true, face, inward, bx - 3.4f, bx + 3.4f, y - .05f, y + .05f, .12f, .05f, Shade(grey, .75f));
+                Slab(true, face, inward, bx - 3.4f, bx + 3.4f, 1.5f, 1.75f, .14f, .1f, 0x3A3A3AFF);
+                for (int s = -1; s <= 1; s += 2) Slab(true, face, inward, s < 0 ? bx - 4.4f : bx + 3.4f, s < 0 ? bx - 3.4f : bx + 4.4f, 0, 11.3f, .06f, .3f, yellow);
+                Slab(true, face, inward, bx - 4.5f, bx + 4.5f, 10.4f, 11.4f, .2f, .6f, 0x4A4E52FF);
+            }
+            Reveal(flap, 1, 0x4A4E52FF);
+            Block(new(bx - 5.5f, 0, -3.4f), new(bx + 5.5f, .35f, -1), 0x7A7266FF);
+            for (int s = -1; s <= 1; s += 2) Vis(Shape.Box, new(bx + s * 5f, .02f, -8f), new(.3f, .1f, 9f), 0xD8B030FF);
+        }
+        else
+        {   // a back door with a cat flap propped open
+            const uint brass = 0xE2B34CFF;
+            foreach (var (face, inward, bottom, col, frame) in new[] { (BO, -1f, .35f, 0x6A3A2AFFu, pale), (BI, 1f, 0f, 0x5A3A28FFu, backRoom.T.Trim) })
+            {
+                Slab(true, face, inward, bx - 2.5f, bx + 2.5f, bottom, 10, .04f, .16f, col, bReal);
+                foreach (var (p0, p1, y0, y1) in new[] { (bx - 1.9f, bx - .25f, 6f, 9.2f), (bx + .25f, bx + 1.9f, 6f, 9.2f), (bx - 1.9f, bx + 1.9f, 2.6f, 5.2f) })
+                    Slab(true, face, inward, p0, p1, y0, y1, .13f, .06f, Shade(col, 1.2f));
+                Slab(true, face, inward, bx - 1.2f, bx + 1.2f, 1.85f, 2.15f, .14f, .08f, 0x3A3A3AFF);
+                Slab(true, face, inward, bx - 1.2f, bx - .9f, .35f, 1.85f, .14f, .08f, 0x3A3A3AFF); Slab(true, face, inward, bx + .9f, bx + 1.2f, .35f, 1.85f, .14f, .08f, 0x3A3A3AFF);
+                Slab(true, face, inward, bx - 2.9f, bx - 2.5f, 0, 10.4f, .06f, .24f, frame); Slab(true, face, inward, bx + 2.5f, bx + 2.9f, 0, 10.4f, .06f, .24f, frame);
+                Slab(true, face, inward, bx - 2.9f, bx + 2.9f, 10, 10.4f, .06f, .24f, frame);
+                Vis(Shape.Sphere, new(bx + 2.1f, 4.65f, face + inward * .3f), new(.35f, .35f, .35f), brass);
+            }
+            Slab(true, BO, -1, bx - 2.9f, bx + 2.9f, 10.4f, 12.3f, .06f, .24f, pale);
+            Reveal(flap, 1, 0x3A3A3AFF);
+            // the flap itself, hooked up and swung outwards
+            Vis(Shape.Box, new(bx, 1.62f, -1.68f), new(1.7f, 1.4f, .08f), 0x8A6A4AFF, rot: new(70, 0, 0));
+            Block(new(bx - 2.8f, 0, -2.4f), new(bx + 2.8f, .35f, -1), stone);
+            // a patio of flags outside it
+            for (float x = bx - 6; x < bx + 6 - .01f; x += 2) for (float z = -4.4f; z < -1.01f; z += 1.7f)
+                Vis(Shape.Box, new(x + 1, -.1f, z + .85f), new(1.94f, .3f, 1.64f), Shade(0x7A7468FF, R(.85f, 1.1f)));
+        }
+        // a lamp over the back way in
+        Vis(Shape.Box, new(bx + (m ? 5.4f : 3.5f), 9.75f, -1.8f), new(.8f, .2f, .8f), 0x2A2A2AFF);
+        Vis(Shape.Box, new(bx + (m ? 5.4f : 3.5f), 9.15f, -1.8f), new(.55f, 1f, .55f), 0xFFD08AFF, true);
+        Lamps.Add(new Lamp { Pos = new(bx + (m ? 5.4f : 3.5f), 8.6f, -2.6f), Color = new(1.2f, .8f, .45f), Radius = 14 });
+
+        // ---- the yard ----
+        void Ground(float x0, float z0, float x1, float z1)
+        {
+            float t = m ? 3 : 2.5f;
+            for (float x = x0; x < x1 - .01f; x += t) for (float z = z0; z < z1 - .01f; z += t)
+            {
+                float xe = MathF.Min(x1, x + t), ze = MathF.Min(z1, z + t);
+                if (m) Vis(Shape.Box, new((x + xe) / 2, -.15f, (z + ze) / 2), new(xe - x - .06f, .3f, ze - z - .06f), Shade(0x46423EFF, R(.88f, 1.08f)));
+                else Vis(Shape.Box, new((x + xe) / 2, -.15f, (z + ze) / 2), new(xe - x, .3f, ze - z), Shade(0x2F4A2CFF, R(.92f, 1.06f)));
+            }
+        }
+        Ground(MinX, MinZ, -1, HouseD + 1); Ground(W + 1, MinZ, MaxX, HouseD + 1); Ground(-1, MinZ, W + 1, -1);
+        // the side strips of the front garden, out past the old corners
+        Ground(MinX, HouseD + 1, -1, D); Ground(W + 1, HouseD + 1, MaxX, D);
+        // The back boundary.
+        if (m)
+        {
+            Block(new(MinX, 0, MinZ), new(MaxX, 3, MinZ + 1.4f), 0, visible: false);
+            Vis(Shape.Box, new(W / 2, .3f, MinZ + .7f), new(MaxX - MinX, .6f, 1.4f), 0x7A7266FF);
+            Vis(Shape.Box, new(W / 2, 2.8f, MinZ + .7f), new(MaxX - MinX, .4f, 1.5f), pale);
+            for (float x = MinX + .6f; x < MaxX - .3f; x += .9f) Vis(Shape.Cylinder, new(x, 1.6f, MinZ + .7f), new(.55f, 2f, .55f), stone, taper: .7f);
+        }
+        else
+        {
+            Block(new(MinX, 0, MinZ), new(MaxX, 3, MinZ + 1.4f), 0x2B4A2AFF);
+            for (float x = MinX + .8f; x < MaxX; x += 1.5f) Vis(Shape.Sphere, new(x, 3, MinZ + .7f), new(1.7f, 1.1f, 1.6f), Shade(0x2B4A2AFF, R(.9f, 1.2f)));
+        }
+        // A path all the way round the house, 5.5 out from the walls.
+        float px0 = -5.5f, px1 = W + 5.5f, pz0 = -5.5f, pz1 = HouseD + 4f;
+        bool OnPatio(float x, float z) => MathF.Abs(x - bx) < 6.8f && z > -4.6f;
+        if (m)
+        {
+            Vis(Shape.Box, new(px0, -.06f, (pz0 + pz1) / 2), new(3.2f, .3f, pz1 - pz0 + 3.2f), 0x5E5A54FF);
+            Vis(Shape.Box, new(px1, -.06f, (pz0 + pz1) / 2), new(3.2f, .3f, pz1 - pz0 + 3.2f), 0x5E5A54FF);
+            Vis(Shape.Box, new(W / 2, -.06f, pz0), new(px1 - px0 - 3.2f, .3f, 3.2f), 0x5E5A54FF);
+        }
+        else
+        {
+            void Stone(float x, float z) { if (!OnPatio(x, z)) Vis(Shape.Box, new(x + R(-.15f, .15f), -.08f, z), new(1.5f, .3f, 1.3f), Shade(stone, R(.85f, 1.1f))); }
+            for (float z = pz0; z <= pz1; z += 1.9f) { Stone(px0, z); Stone(px1, z); }
+            for (float x = px0 + 1.9f; x < px1 - 1.8f; x += 1.9f) Stone(x, pz0);
+        }
+        // Lamp posts at the museum's corners; trees and a shed in the house's back garden.
+        if (m)
+        {
+            foreach (var lp in new[] { new Vector3(px0 - 2.6f, 0, pz0 - 2.6f), new Vector3(px1 + 2.6f, 0, pz0 - 2.6f), new Vector3(px0 - 2.6f, 0, HouseD - 4), new Vector3(px1 + 2.6f, 0, HouseD - 4) })
+            {
+                Block(lp - new Vector3(.35f, 0, .35f), lp + new Vector3(.35f, 7.4f, .35f), 0, visible: false);
+                Vis(Shape.Box, lp + new Vector3(0, .5f, 0), new(1f, 1f, 1f), 0x2A2A2AFF);
+                Vis(Shape.Cylinder, lp + new Vector3(0, 4, 0), new(.3f, 7, .3f), 0x2A2A2AFF);
+                Vis(Shape.Box, lp + new Vector3(0, 7.8f, 0), new(.9f, 1.1f, .9f), 0xFFD08AFF, true);
+                Vis(Shape.Box, lp + new Vector3(0, 8.45f, 0), new(1.2f, .2f, 1.2f), 0x2A2A2AFF);
+                Lamps.Add(new Lamp { Pos = lp + new Vector3(0, 7.6f, 0), Color = new(1.1f, .85f, .55f), Radius = 13 });
+            }
+            for (int k = 0; k < 6; k++)
+            {   // square stone planters with clipped box shrubs
+                var c = new Vector3(rng.Next(2) == 0 ? R(MinX + 3, px0 - 3) : R(px1 + 3, MaxX - 3), 0, R(MinZ + 3, HouseD - 2));
+                if (Entries.Any(e => Vector2.Distance(new(e.Pos.X, e.Pos.Z), new(c.X, c.Z)) < 6)) continue;
+                Block(c - new Vector3(1, 0, 1), c + new Vector3(1, 1.6f, 1), stone);
+                Vis(Shape.Sphere, c + new Vector3(0, 2.4f, 0), new(1.9f, 1.8f, 1.9f), Shade(0x2E4A2EFF, R(.9f, 1.15f)));
+            }
+        }
+        else
+        {
+            // a garden shed in a back corner
+            bool sl = rng.Next(2) == 0; float shx = sl ? MinX + 4.6f : MaxX - 4.6f, shz = MinZ + 4.4f;
+            Block(new(shx - 2.6f, 0, shz - 2.4f), new(shx + 2.6f, 5.2f, shz + 2.4f), 0x6A4A2EFF);
+            for (float x = shx - 2.3f; x < shx + 2.4f; x += .6f) Vis(Shape.Box, new(x, 2.6f, shz + 2.42f), new(.06f, 5.1f, .04f), 0x553A22FF);
+            Block(new(shx - 3f, 5.2f, shz - 2.8f), new(shx + 3f, 5.6f, shz + 3f), 0x3A3A3AFF);
+            Vis(Shape.Box, new(shx, 2.1f, shz + 2.5f), new(1.8f, 4.2f, .1f), 0x4A3420FF);
+            Vis(Shape.Box, new(shx + (sl ? 2.66f : -2.66f), 3.2f, shz), new(.1f, 1.4f, 1.8f), 0x5F86B8FF, true);
+            // trees, kept out of the paths and away from the ways in
+            int trees = 0;
+            for (int tries = 0; tries < 40 && trees < 5; tries++)
+            {
+                float side = rng.Next(3); Vector3 c;
+                if (side == 0) c = new(R(MinX + 2.6f, px0 - 2.6f), 0, R(MinZ + 3, HouseD - 2));
+                else if (side == 1) c = new(R(px1 + 2.6f, MaxX - 2.6f), 0, R(MinZ + 3, HouseD - 2));
+                else c = new(R(px0 + 3, px1 - 3), 0, R(MinZ + 2.6f, pz0 - 2.6f));
+                if (Entries.Any(e => Vector2.Distance(new(e.Pos.X, e.Pos.Z), new(c.X, c.Z)) < 7) || Vector2.Distance(new(c.X, c.Z), new(shx, shz)) < 7) continue;
+                if (Solids.Any(s => s.B.Max.Y > .5f && s.B.Min.X < c.X + 2 && s.B.Max.X > c.X - 2 && s.B.Min.Z < c.Z + 2 && s.B.Max.Z > c.Z - 2 && s.B.Max.Y < 20)) continue;
+                trees++;
+                Block(c - new Vector3(.55f, 0, .55f), c + new Vector3(.55f, 7, .55f), 0, visible: false);
+                Vis(Shape.Cylinder, c + new Vector3(0, 3.5f, 0), new(1.1f, 7, 1.1f), 0x4A3424FF, taper: .7f);
+                float hgt = R(8.5f, 10.5f);
+                for (int k = 0; k < 5; k++) { float ang = k * 1.26f + R(0, .5f); Vis(Shape.Sphere, c + new Vector3(MathF.Sin(ang) * 1.6f, hgt + R(-.6f, .8f), MathF.Cos(ang) * 1.6f), new Vector3(3.6f, 3f, 3.6f) * R(.85f, 1.15f), Shade(0x2E5232FF, R(.8f, 1.2f))); }
+                Vis(Shape.Sphere, c + new Vector3(0, hgt + 1.4f, 0), new(3.4f, 2.8f, 3.4f), Shade(0x34603AFF, R(.9f, 1.1f)));
+            }
+        }
+    }
+
+    // ---- furniture -----------------------------------------------------------------------
+    // Rooms are furnished like real ones: a feature piece (fireplace, piano or bed) centred on the best wall,
+    // more pieces lined up along the walls facing into the room, a grouping in the middle, and odds and ends in corners.
+    // A piece's front is its local +z. o turns it so the front faces: 0 +z, 1 +x, 2 -z, 3 -x.
+
+    readonly record struct Rect(float X0, float Z0, float X1, float Z1, int G)
+    {
+        public bool Hits(Rect o, float pad) => X0 < o.X1 + pad && X1 > o.X0 - pad && Z0 < o.Z1 + pad && Z1 > o.Z0 - pad;
+    }
+
+    /// <summary>Local footprint (x0, z0, x1, z1); z0 is the back, which goes against a wall.</summary>
+    static (float x0, float z0, float x1, float z1) Foot(Piece p, float len = 0) => p switch
+    {
+        Piece.Table => (-2.7f, -2.4f, 2.7f, 2.4f),
+        Piece.Bookcase => (-2.7f, -1.1f, 2.7f, 1.1f),
+        Piece.Clock => (-2.7f, -1f, 2.7f, 1f),
+        Piece.Armchair => (-2.4f, -2.2f, 2.4f, 2.2f),
+        Piece.Sofa => (-3.8f, -2.2f, 3.8f, 2.2f),
+        Piece.Crates => (-2.65f, -2.5f, 2.65f, 2.45f),
+        Piece.Cabinet => (-2.7f, -1.3f, 2.7f, 1.3f),
+        Piece.Piano => (-2.7f, -1.6f, 2.7f, 1.6f),
+        Piece.Fireplace => (-3.5f, -1.3f, 3.5f, 1.6f),
+        Piece.Bed => (-2.6f, -3.8f, 2.6f, 3.6f),
+        Piece.Wardrobe => (-2.7f, -1.3f, 2.7f, 1.35f),
+        Piece.Billiard => (-4.8f, -2.8f, 4.8f, 2.8f),
+        Piece.Dining => (-len / 2, -2.2f, len / 2, 2.2f),
+        Piece.LowTable => (-2f, -1.3f, 2f, 1.3f),
+        Piece.FloorLamp => (-.6f, -.6f, .6f, .6f),
+        Piece.Plinth => (-1.25f, -1.25f, 1.25f, 1.25f),
+        Piece.Statue => (-1.8f, -1.8f, 1.8f, 1.8f),
+        Piece.Armour => (-1.1f, -1.1f, 1.1f, 1.1f),
+        Piece.Sarcophagus => (-3.8f, -1.8f, 3.8f, 1.8f),
+        Piece.Skeleton => (-6.6f, -3f, 6.6f, 3f),
+        Piece.Bench => (-2.5f, -.9f, 2.5f, .9f),
+        Piece.Chair => (-ChairW / 2, -ChairW / 2, ChairW / 2, ChairW / 2),
+        _ => (-.9f, -.9f, .9f, .9f), // chair, plant, nightstand
+    };
+    static Rect FootRect(Piece p, Vector3 c, int o, int g, float len = 0)
+    {
+        var (x0, z0, x1, z1) = Foot(p, len); var a = L(c, o, x0, 0, z0); var b = L(c, o, x1, 0, z1);
+        return new(MathF.Min(a.X, b.X), MathF.Min(a.Z, b.Z), MathF.Max(a.X, b.X), MathF.Max(a.Z, b.Z), g);
+    }
+
+    void BuildFurniture() { foreach (var room in Rooms) Furnish(room); }
+
+    void Furnish(Room room)
+    {
+        var th = room.T; var placed = new List<Rect>(); var keep = new List<Rect>(); int lamps = 3, group = 0;
+        // Keep the vent and the letterbox landing clear.
+        if (room == VentRoom) keep.Add(new(Vent.X - 4.4f, Vent.Z - 4.4f, Vent.X + 4.4f, Vent.Z + 4.4f, 0));
+        if (room == EntryRoom) keep.Add(new(DoorX - 3.2f, HouseD - 4.5f, DoorX + 3.2f, HouseD, 0));
+        if (room.Contains(new(WindowX, 0, HouseD - 1), .1f)) keep.Add(new(WindowX - 3.4f, HouseD - 4.5f, WindowX + 3.4f, HouseD, 0));
+        keep.AddRange(entryKeep);
+        // Wall pieces (group 0) can sit close together; a centre grouping keeps a vacuum-wide aisle from everything else.
+        // (3.4 leaves at least one row of nav cells, so no pocket of floor gets sealed off.)
+        static float Pad(int a, int b) => a == b ? (a == 0 ? .3f : .2f) : (a > 0 || b > 0 ? 3.4f : .2f);
+        // The space in front of each window and picture on this room's walls.
+        var fronts = Views.Where(v => room.Contains(v.AlongX ? new(v.A0 / 2 + v.A1 / 2, 0, v.Face + v.Inward) : new(v.Face + v.Inward, 0, v.A0 / 2 + v.A1 / 2)))
+            .Select(v => (v, r: v.AlongX ? new Rect(v.A0, MathF.Min(v.Face, v.Face + v.Inward * ViewDepth), v.A1, MathF.Max(v.Face, v.Face + v.Inward * ViewDepth), 0)
+                                         : new Rect(MathF.Min(v.Face, v.Face + v.Inward * ViewDepth), v.A0, MathF.Max(v.Face, v.Face + v.Inward * ViewDepth), v.A1, 0))).ToList();
+        // claim: the feature piece may stand in front of a picture (which then isn't hung), never a window.
+        bool Put(Piece p, Vector3 c, int o, int g, float len = 0, bool claim = false)
+        {
+            var r = FootRect(p, c, o, g, len); float m = g > 0 ? 3.4f : .1f;
+            if (r.X0 < room.X0 + m || r.X1 > room.X1 - m || r.Z0 < room.Z0 + m || r.Z1 > room.Z1 - m) return false;
+            if (keep.Any(k => k.Hits(r, 0)) || placed.Any(q => q.Hits(r, Pad(q.G, g)))) return false;
+            bool lamp = lamps > 0 && (p == Piece.FloorLamp || (p is Piece.Table or Piece.Nightstand or Piece.Dining or Piece.Piano or Piece.Plinth && rng.Next(3) > 0));
+            // Build it, then measure it: anything taller than the bottom of a window or picture it stands in front of comes
+            // straight back out again (lamp and loot spots included).
+            int np = Prims.Count, ns = Solids.Count, nsp = Spots.Count, nl = Lamps.Count, nr = Rugs.Count;
+            Make(p, c, o, lamp, len);
+            float top = 0; for (int i = np; i < Prims.Count; i++) top = MathF.Max(top, Prims[i].C.Y + Prims[i].S.Y / 2);
+            var under = fronts.Where(f => f.r.Hits(r, 0) && top > f.v.Y0 + .1f).ToList();
+            if (under.Any(f => f.v.Window || !claim))
+            {
+                Prims.RemoveRange(np, Prims.Count - np); Solids.RemoveRange(ns, Solids.Count - ns); Spots.RemoveRange(nsp, Spots.Count - nsp);
+                Lamps.RemoveRange(nl, Lamps.Count - nl); Rugs.RemoveRange(nr, Rugs.Count - nr);
+                return false;
+            }
+            foreach (var f in under) f.v.Off = true;
+            placed.Add(r); if (lamp) lamps--;
+            Standing.Add((r.X0, r.Z0, r.X1, r.Z1, top));
+            return true;
+        }
+
+        int col = room.Col, row = room.Row;
+        var sides = new (bool alongX, float at, float face, float inward, float a0, float a1, int o)[]
+        {
+            (false, col == 0 ? -.5f : ColStart(col), room.X0, 1, room.Z0, room.Z1, 1),
+            (false, col == cols - 1 ? W + .5f : ColEnd(col), room.X1, -1, room.Z0, room.Z1, 3),
+            (true, row == 0 ? -.5f : RowStart(row), room.Z0, 1, room.X0, room.X1, 0),
+            (true, row == rows - 1 ? HouseD + .5f : RowEnd(row), room.Z1, -1, room.X0, room.X1, 2),
+        };
+        // Keep a clear landing inside every doorway, arch and knocked-through wall.
+        foreach (var sd in sides) foreach (var h in HolesOn(sd.alongX, sd.at, false).Where(q => q.Y0 < 3))
+        {
+            float h0 = MathF.Max(h.A0 - 1.2f, sd.a0), h1 = MathF.Min(h.A1 + 1.2f, sd.a1), d0 = sd.face, d1 = sd.face + sd.inward * 3.2f;
+            if (h1 <= h0) continue;
+            keep.Add(sd.alongX ? new(h0, MathF.Min(d0, d1), h1, MathF.Max(d0, d1), 0) : new(MathF.Min(d0, d1), h0, MathF.Max(d0, d1), h1, 0));
+        }
+        Vector3 OnWall(int s, Piece p, float a)
+        {
+            var sd = sides[s]; float d = -Foot(p).z0 + .15f;
+            return sd.alongX ? new(a, 0, sd.face + sd.inward * d) : new(sd.face + sd.inward * d, 0, a);
+        }
+        // Stretches of solid wall, clear of doorways, arches, knocked-through walls and windows. Pieces run right into
+        // the corners, the way real rooms are furnished, which also stops little sealed pockets forming there.
+        List<(float a, float b)> Usable(int s)
+        {
+            var sd = sides[s]; var free = new List<(float a, float b)> { (sd.a0 + .15f, sd.a1 - .15f) };
+            foreach (var h in HolesOn(sd.alongX, sd.at, true))
+            {
+                float h0 = h.A0 - 1.2f, h1 = h.A1 + 1.2f; var next = new List<(float a, float b)>();
+                foreach (var (a, b) in free) { if (h1 <= a || h0 >= b) next.Add((a, b)); else { if (h0 > a) next.Add((a, h0)); if (h1 < b) next.Add((h1, b)); } }
+                free = next;
+            }
+            return free.Where(q => q.b - q.a > 1.8f).ToList();
+        }
+        bool WallAt(int s, float a) => !HolesOn(sides[s].alongX, sides[s].at, true).Any(h => h.A0 - 1f < a && h.A1 + 1f > a && h.Y0 < 3);
+
+        // 1. Feature piece, centred on the longest clear wall.
+        if (th.Feature is Piece f)
+        {
+            float w = Foot(f).x1 * 2;
+            // Longest stretch first, centred if possible, else slid along until it's clear of the windows.
+            var spans = Enumerable.Range(0, 4).SelectMany(s => Usable(s).Select(q => (s, q))).Where(t => t.q.b - t.q.a >= w).OrderByDescending(t => t.q.b - t.q.a);
+            bool done = false;
+            foreach (var best in spans)
+            {
+                float centre = (best.q.a + best.q.b) / 2, slack = (best.q.b - best.q.a - w) / 2;
+                for (float off = 0; off <= slack && !done; off = off <= 0 ? -off + 1 : -off)
+                {
+                    float a = centre + off; if (!Put(f, OnWall(best.s, f, a), sides[best.s].o, 0, 0, claim: true)) continue;
+                    done = true;
+                    if (f == Piece.Bed)
+                        for (int k = -1; k <= 1; k += 2) if (a + k * 3.9f - .9f > best.q.a && a + k * 3.9f + .9f < best.q.b) Put(Piece.Nightstand, OnWall(best.s, Piece.Nightstand, a + k * 3.9f), sides[best.s].o, 0);
+                }
+                if (done) break;
+            }
+        }
+        // 2. Pieces along the walls, with the odd gap.
+        for (int s = 0; s < 4; s++) foreach (var (a0, a1) in Usable(s))
+        {
+            float cur = a0 + R(0, 1);
+            for (int guard = 0; guard < 16 && cur < a1 - 1.8f; guard++)
+            {
+                if (rng.Next(5) == 0) { cur += R(1.5f, 3.5f); continue; }
+                var p = Pick(th.Wall); float w = Foot(p).x1 * 2;
+                if (cur + w > a1) { cur += 1; continue; }
+                if (Put(p, OnWall(s, p, cur + w / 2), sides[s].o, 0)) cur += w + R(.6f, 2.2f); else cur += 1;
+            }
+        }
+        // 3. A grouping in the middle (two in a long room).
+        float zx0 = room.X0 + 6.2f, zx1 = room.X1 - 6.2f, zz0 = room.Z0 + 6.2f, zz1 = room.Z1 - 6.2f;
+        var mid = new Vector3((zx0 + zx1) / 2, 0, (zz0 + zz1) / 2);
+        if (th.Centre == Centre.None)
+        {   // just a rug, kept clear of the furniture so its edges don't run into anything
+            float hx = R(3, 4), hz = R(2.4f, 3);
+            if (!placed.Any(q => q.Hits(new Rect(mid.X - hx, mid.Z - hz, mid.X + hx, mid.Z + hz, 0), .1f))) Rug(mid, hx, hz);
+        }
+        else if (zx1 > zx0 && zz1 > zz0)
+        {
+            bool longX = zx1 - zx0 >= zz1 - zz0; float len = longX ? zx1 - zx0 : zz1 - zz0; var ax = longX ? Vector3.UnitX : Vector3.UnitZ;
+            int n = len >= 16 && th.Centre is not (Centre.Dining or Centre.Billiard or Centre.Dinosaur or Centre.Sarcophagus or Centre.Statue) ? 2 : 1;
+            for (int k = 0; k < n; k++) Group(th.Centre, n == 1 ? mid : mid + ax * (k == 0 ? -1 : 1) * len / 4, longX, n == 1 ? len : len / 2, ++group);
+        }
+        // Museum galleries keep a dim night light burning in a hanging lantern.
+        if (Museum)
+        {
+            var lc = room.Centre + new Vector3(0, 0, 0);
+            Vis(Shape.Cylinder, lc + new Vector3(0, 14, 0), new(.08f, 2, .08f), 0x2A2A2AFF);
+            Vis(Shape.Cylinder, lc + new Vector3(0, 12.6f, 0), new(1.6f, 1, 1.6f), 0xB98B3EFF, taper: .6f);
+            Vis(Shape.Sphere, lc + new Vector3(0, 12f, 0), new(1.2f, .9f, 1.2f), 0xFFE6B0FF, true);
+            Lamps.Add(new Lamp { Pos = lc + new Vector3(0, 11.5f, 0), Color = new(.42f, .42f, .4f), Radius = 20 });
+        }
+        // 4. Corners.
+        foreach (var (sx, sz) in new[] { (0, 2), (1, 2), (0, 3), (1, 3) })
+        {
+            if (rng.Next(10) < 4) continue;
+            float x = sx == 0 ? room.X0 + 1.5f : room.X1 - 1.5f, z = sz == 2 ? room.Z0 + 1.5f : room.Z1 - 1.5f;
+            if (WallAt(sx, z) && WallAt(sz, x)) Put(Pick(th.Corner), new(x, 0, z), 0, -1);
+        }
+
+        void Group(Centre kind, Vector3 c, bool longX, float len, int g)
+        {
+            int along = longX ? 0 : 1; // lays a piece's width along the long axis
+            Vector3 side = longX ? Vector3.UnitZ : Vector3.UnitX, ax = longX ? Vector3.UnitX : Vector3.UnitZ;
+            static int Facing(Vector3 d) => MathF.Abs(d.X) > MathF.Abs(d.Z) ? (d.X > 0 ? 1 : 3) : (d.Z > 0 ? 0 : 2);
+            void GroupRug(float along2, float across) => Rug(c, longX ? along2 : across, longX ? across : along2);
+            switch (kind)
+            {
+                case Centre.Lounge:
+                    if (!Put(Piece.LowTable, c, along, g)) return;
+                    GroupRug(4.6f, 4.6f);
+                    // Seats either side of the coffee table, or at its ends if the room is too narrow.
+                    for (int sgn = -1; sgn <= 1; sgn += 2)
+                        if (!Put(sgn < 0 && rng.Next(2) == 0 ? Piece.Sofa : Piece.Armchair, c + side * (sgn * 4f), Facing(-side * sgn), g))
+                            Put(Piece.Armchair, c + ax * (sgn * 4.4f), Facing(-ax * sgn), g);
+                    break;
+                case Centre.Dining:
+                {
+                    float l = Math.Clamp(len - 2, 5.4f, 10.8f);
+                    if (!Put(Piece.Dining, c, along, g, l)) return;
+                    GroupRug(l / 2 + 2.6f, 4.8f);
+                    int seats = (int)(l / 2.7f);
+                    for (int k = 0; k < seats; k++)
+                    {
+                        float t = -l / 2 + (k + .5f) * l / seats;
+                        for (int sgn = -1; sgn <= 1; sgn += 2) Put(Piece.Chair, c + ax * t + side * (sgn * 3.5f), Facing(-side * sgn), g);
+                    }
+                    for (int sgn = -1; sgn <= 1; sgn += 2) Put(Piece.Chair, c + ax * (sgn * (l / 2 + 1.3f)), Facing(-ax * sgn), g);
+                    break;
+                }
+                case Centre.Desk:
+                    if (!Put(Piece.Table, c, along, g)) return;
+                    GroupRug(3.6f, 4.4f);
+                    Put(Piece.Chair, c + side * 3.7f, Facing(-side), g);
+                    break;
+                case Centre.Billiard:
+                    Put(Piece.Billiard, c, along, g); break;
+                case Centre.Display:
+                    Put(Piece.Cabinet, c + side * 1.45f, Facing(side), g); Put(Piece.Cabinet, c - side * 1.45f, Facing(-side), g); break;
+                case Centre.Crates:
+                    Put(Piece.Crates, c, 0, g); if (len >= 13) Put(Piece.Crates, c + ax * 6.2f, 0, g); break;
+                case Centre.Table:
+                    if (!Put(Piece.Table, c, along, g)) return;
+                    GroupRug(4.4f, 4.4f);
+                    for (int sgn = -1; sgn <= 1; sgn += 2) { Put(Piece.Chair, c + side * (sgn * 3.7f), Facing(-side * sgn), g); Put(Piece.Chair, c + ax * (sgn * 4f), Facing(-ax * sgn), g); }
+                    break;
+                // ---- museum ----
+                case Centre.Dinosaur:
+                    if (Put(Piece.Skeleton, c, rng.Next(2) == 0 ? along : along + 2, g)) break;
+                    goto case Centre.Plinths;
+                case Centre.Sarcophagus:
+                    if (!Put(Piece.Sarcophagus, c, along, g)) goto case Centre.Plinths;
+                    for (int sgn = -1; sgn <= 1; sgn += 2) Put(Piece.Plinth, c + ax * (sgn * 6.2f), Facing(-ax * sgn), g);
+                    break;
+                case Centre.Statue:
+                    if (!Put(Piece.Statue, c, Facing(side), g)) goto case Centre.Plinths;
+                    for (int sgn = -1; sgn <= 1; sgn += 2) Put(Piece.Bench, c + side * (sgn * 5f), Facing(-side * sgn), g);
+                    break;
+                case Centre.Benches:
+                    for (int sgn = -1; sgn <= 1; sgn += 2) Put(Piece.Bench, c + side * (sgn * 1.2f), Facing(side * sgn), g);
+                    break;
+                case Centre.Plinths:
+                {
+                    // A little grid of exhibits, as many as fit.
+                    float sp = 4.6f; int na = Math.Clamp((int)((len - 1) / sp) + 1, 1, 3);
+                    for (int i = 0; i < na; i++) for (int sgn = -1; sgn <= 1; sgn += 2)
+                        Put(Piece.Plinth, c + ax * ((i - (na - 1) / 2f) * sp) + side * (sgn * 2.3f), Facing(side * sgn), g);
+                    break;
+                }
+            }
+        }
+    }
+
+    void Make(Piece p, Vector3 c, int o, bool lamp, float len)
+    {
+        switch (p)
+        {
+            case Piece.Table: Table(c, o, lamp); break;
+            case Piece.Bookcase: Bookcase(c, o); break;
+            case Piece.Clock: Clock(c, o); break;
+            case Piece.Armchair: Armchair(c, o); break;
+            case Piece.Sofa: Armchair(c, o, 3.8f); break;
+            case Piece.Crates: Crates(c); break;
+            case Piece.Cabinet: Cabinet(c, o); break;
+            case Piece.Piano: Piano(c, o, lamp); break;
+            case Piece.Fireplace: Fireplace(c, o); break;
+            case Piece.Bed: Bed(c, o); break;
+            case Piece.Wardrobe: Wardrobe(c, o); break;
+            case Piece.Chair: Chair(c, o); break;
+            case Piece.Plant: Plant(c); break;
+            case Piece.FloorLamp: FloorLamp(c, lamp); break;
+            case Piece.Billiard: Billiard(c, o); break;
+            case Piece.Dining: DiningTable(c, o, len, lamp); break;
+            case Piece.LowTable: LowTable(c, o); break;
+            case Piece.Nightstand: Nightstand(c, o, lamp); break;
+            case Piece.Plinth: Plinth(c, o, lamp); break;
+            case Piece.Statue: Statue(c, o); break;
+            case Piece.Armour: Armour(c, o); break;
+            case Piece.Sarcophagus: Sarcophagus(c, o); break;
+            case Piece.Skeleton: Skeleton(c, o); break;
+            case Piece.Bench: Bench(c, o); break;
+        }
+    }
+
+    void Rug(Vector3 c, float hx, float hz)
+    {
+        // Rugs lie at the same height, so two that overlapped would flicker into each other; skip any that would
+        // overlap another rug or the vent grate.
+        if (Rugs.Any(r => r.x0 < c.X + hx && r.x1 > c.X - hx && r.z0 < c.Z + hz && r.z1 > c.Z - hz)) return;
+        if (MathF.Abs(Vent.X - c.X) < hx + 1.6f && MathF.Abs(Vent.Z - c.Z) < hz + 1.6f) return;
+        uint col = Pick(Cloths);
+        Rugs.Add((c.X - hx, c.Z - hz, c.X + hx, c.Z + hz));
+        Vis(Shape.Box, new(c.X, .02f, c.Z), new(hx * 2, .08f, hz * 2), Shade(col, .75f));
+        Vis(Shape.Box, new(c.X, .05f, c.Z), new(hx * 2 - .5f, .08f, hz * 2 - .5f), 0xD8B878FF);
+        Vis(Shape.Box, new(c.X, .08f, c.Z), new(hx * 2 - .8f, .08f, hz * 2 - .8f), col);
+    }
+
+    static Vector3 L(Vector3 c, int o, float x, float y, float z) => c + o switch { 0 => new Vector3(x, y, z), 1 => new Vector3(z, y, -x), 2 => new Vector3(-x, y, -z), _ => new Vector3(-z, y, x) };
+    static Vector3 Sz(int o, float x, float y, float z) => o % 2 == 0 ? new(x, y, z) : new(z, y, x);
+    static Box BoxL(Vector3 c, int o, float x0, float y0, float z0, float x1, float y1, float z1)
+    { var a = L(c, o, x0, y0, z0); var b = L(c, o, x1, y1, z1); return new Box(Vector3.Min(a, b), Vector3.Max(a, b)); }
+    void LB(Vector3 c, int o, float x0, float y0, float z0, float x1, float y1, float z1, uint col, Surface s = Surface.Hard, bool glass = false)
+    { var b = BoxL(c, o, x0, y0, z0, x1, y1, z1); Block(b.Min, b.Max, col, s, true, glass); }
+    void Spot(Vector3 c, int o, float x, float y, float z) => Spots.Add(L(c, o, x, y + .05f, z));
 
     void TableLamp(Vector3 p)
     {
@@ -206,28 +1373,29 @@ public class Level
         Lamps.Add(new Lamp { Pos = p + new Vector3(0, 2.2f, 0), Color = new(1.25f, .78f, .38f), Radius = 15 });
     }
 
-    void Table(Vector3 c, bool t, bool lamp)
+    void Table(Vector3 c, int o, bool lamp)
     {
-        uint w = Pick(Woods); float h = R(4.6f, 6.2f), a = 2.7f, b = R(1.8f, 2.4f);
-        LB(c, t, -a, h - .45f, -b, a, h, b, w);
+        // Table height is about 1.65x a chair seat's, as in a real room (75cm table, 46cm seat at this scale of ~20cm a unit).
+        uint w = Pick(Woods); const float h = TableH; float a = 2.7f, b = R(1.8f, 2.4f);
+        LB(c, o, -a, h - .45f, -b, a, h, b, w);
         for (int i = -1; i <= 1; i += 2) for (int j = -1; j <= 1; j += 2)
-            LB(c, t, i < 0 ? -a : a - .55f, 0, j < 0 ? -b : b - .55f, i < 0 ? -a + .55f : a, h - .45f, j < 0 ? -b + .55f : b, Shade(w, .8f));
+            LB(c, o, i < 0 ? -a : a - .55f, 0, j < 0 ? -b : b - .55f, i < 0 ? -a + .55f : a, h - .45f, j < 0 ? -b + .55f : b, Shade(w, .8f));
         // cloth runner, purely visual
-        Prims.Add(new Prim(Shape.Box, L(c, t, 0, h + .01f, 0), t ? new(b * 2 + .06f, .06f, 1.8f) : new(1.8f, .06f, b * 2 + .06f), Pick(Cloths)));
-        if (lamp) TableLamp(L(c, t, 0, h, 0));
-        Spot(c, t, -1.8f, h, -.8f); Spot(c, t, 1.8f, h, .8f); if (!lamp) Spot(c, t, 0, h, 0);
-        if (rng.Next(2) == 0) { float s = 1.5f; LB(c, t, -s / 2, 0, -s / 2, s / 2, s, s / 2, 0xA9844FFF); Spot(c, t, 0, s, 0); }
+        Prims.Add(new Prim(Shape.Box, L(c, o, 0, h + .01f, 0), Sz(o, 1.8f, .06f, b * 2 + .06f), Pick(Cloths)));
+        if (lamp) TableLamp(L(c, o, 0, h, 0));
+        Spot(c, o, -1.8f, h, -.8f); Spot(c, o, 1.8f, h, .8f); if (!lamp) Spot(c, o, 0, h, 0);
+        if (rng.Next(2) == 0) { float s = 1.5f; LB(c, o, -s / 2, 0, -s / 2, s / 2, s, s / 2, 0xA9844FFF); Spot(c, o, 0, s, 0); }
     }
 
-    void Bookcase(Vector3 c, bool t)
+    void Bookcase(Vector3 c, int o)
     {
         uint w = Pick(Woods); const float a = 2.7f, z0 = -1.1f, z1 = 1.1f, bay = 3f;
-        LB(c, t, -a, 0, z0, a, 9.6f, z0 + .2f, Shade(w, .65f));
-        LB(c, t, -a, 0, z0 + .2f, -a + .35f, 9.6f, z1, w); LB(c, t, a - .35f, 0, z0 + .2f, a, 9.6f, z1, w);
+        LB(c, o, -a, 0, z0, a, 9.6f, z0 + .2f, Shade(w, .65f));
+        LB(c, o, -a, 0, z0 + .2f, -a + .35f, 9.6f, z1, w); LB(c, o, a - .35f, 0, z0 + .2f, a, 9.6f, z1, w);
         for (int s = 0; s < 4; s++)
         {
             float y = .3f + s * bay;
-            LB(c, t, -a + .35f, y - .3f, z0 + .2f, a - .35f, y, z1, Shade(w, 1.1f));
+            LB(c, o, -a + .35f, y - .3f, z0 + .2f, a - .35f, y, z1, Shade(w, 1.1f));
             if (s == 3) break;
             // books fill one side, loot sits on the other
             int side = rng.Next(2) == 0 ? -1 : 1; float x = (a - .4f) * side, room = R(1.7f, 2.7f), h = 0, start = x;
@@ -235,43 +1403,43 @@ public class Level
             {
                 float th = R(.22f, .45f), bh = R(1.6f, 2.4f); h = Math.Max(h, bh);
                 float nx = x - side * th;
-                Vis(Shape.Box, L(c, t, (x + nx) / 2, y + bh / 2, z0 + 1f), t ? new(1.4f, bh, th - .03f) : new(th - .03f, bh, 1.4f), Shade(Pick(Cloths), R(.7f, 1.2f)));
+                Vis(Shape.Box, L(c, o, (x + nx) / 2, y + bh / 2, z0 + 1f), Sz(o, th - .03f, bh, 1.4f), Shade(Pick(Cloths), R(.7f, 1.2f)));
                 x = nx; room -= th;
             }
-            Solids.Add(new Solid { B = new Box(L(c, t, Math.Min(start, x), y, z0 + .2f), L(c, t, Math.Max(start, x), y + h, z0 + 1.7f)) });
-            Spot(c, t, -side * 1.4f, y, .2f);
+            Solids.Add(new Solid { B = BoxL(c, o, Math.Min(start, x), y, z0 + .2f, Math.Max(start, x), y + h, z0 + 1.7f) });
+            Spot(c, o, -side * 1.4f, y, .2f);
         }
-        Spot(c, t, R(-1.5f, 1.5f), 9.6f, 0);
+        Spot(c, o, R(-1.5f, 1.5f), 9.6f, 0);
     }
 
-    void Clock(Vector3 c)
+    void Clock(Vector3 c, int o)
     {
-        uint w = Pick(Woods);
-        LB(c, false, -1.3f, 0, -1, 1.3f, 1.6f, 1, w);
-        LB(c, false, -1.3f, 1.6f, -1, 1.3f, 7, .8f, Shade(w, .85f)); // sides stay flush so they can be climbed
-        LB(c, false, -1.3f, 7, -1, 1.3f, 9.6f, 1, w);
-        Vis(Shape.Cylinder, c + new Vector3(0, 8.3f, 1.02f), new(2, .1f, 2), 0xF5E6C0FF, true, 1, new(90, 0, 0));
-        Vis(Shape.Box, c + new Vector3(0, 8.65f, 1.1f), new(.1f, .75f, .05f), 0x20180FFF);
-        Vis(Shape.Box, c + new Vector3(.25f, 8.3f, 1.1f), new(.55f, .1f, .05f), 0x20180FFF);
-        Vis(Shape.Box, c + new Vector3(0, 4.3f, .8f), new(1.3f, 4, .06f), 0x20180FFF);
-        Vis(Shape.Cylinder, c + new Vector3(0, 3.1f, .86f), new(.8f, .08f, .8f), 0xE0B050FF, false, 1, new(90, 0, 0));
-        Vis(Shape.Box, c + new Vector3(0, 4.6f, .86f), new(.08f, 2.6f, .05f), 0xE0B050FF);
-        Block(c + new Vector3(1.3f, 0, -1), c + new Vector3(2.7f, 3, 1), 0xA9844FFF);
-        Block(c + new Vector3(-2.7f, 0, -.8f), c + new Vector3(-1.3f, 1.6f, .8f), 0x8A6A3FFF);
-        Spot(c, false, 2, 3, 0); Spot(c, false, -2, 1.6f, 0); Spot(c, false, 0, 9.6f, 0);
+        uint w = Pick(Woods); var face = o % 2 == 0 ? new Vector3(90, 0, 0) : new Vector3(0, 0, 90);
+        LB(c, o, -1.3f, 0, -1, 1.3f, 1.6f, 1, w);
+        LB(c, o, -1.3f, 1.6f, -1, 1.3f, 7, .8f, Shade(w, .85f)); // sides stay flush so they can be climbed
+        LB(c, o, -1.3f, 7, -1, 1.3f, 9.6f, 1, w);
+        Vis(Shape.Cylinder, L(c, o, 0, 8.3f, 1.02f), new(2, .1f, 2), 0xF5E6C0FF, true, 1, face);
+        Vis(Shape.Box, L(c, o, 0, 8.65f, 1.1f), Sz(o, .1f, .75f, .05f), 0x20180FFF);
+        Vis(Shape.Box, L(c, o, .25f, 8.3f, 1.1f), Sz(o, .55f, .1f, .05f), 0x20180FFF);
+        Vis(Shape.Box, L(c, o, 0, 4.3f, .8f), Sz(o, 1.3f, 4, .06f), 0x20180FFF);
+        Vis(Shape.Cylinder, L(c, o, 0, 3.1f, .86f), new(.8f, .08f, .8f), 0xE0B050FF, false, 1, face);
+        Vis(Shape.Box, L(c, o, 0, 4.6f, .86f), Sz(o, .08f, 2.6f, .05f), 0xE0B050FF);
+        LB(c, o, 1.3f, 0, -1, 2.7f, 3, 1, 0xA9844FFF);
+        LB(c, o, -2.7f, 0, -.8f, -1.3f, 1.6f, .8f, 0x8A6A3FFF);
+        Spot(c, o, 2, 3, 0); Spot(c, o, -2, 1.6f, 0); Spot(c, o, 0, 9.6f, 0);
     }
 
-    void Armchair(Vector3 c, bool t, bool lamp)
+    /// <summary>An armchair, or a sofa when wider.</summary>
+    void Armchair(Vector3 c, int o, float hw = 2.4f)
     {
         uint f = Pick(Cloths);
-        LB(c, t, -2.4f, .5f, -2.2f, 2.4f, 2.6f, 2.2f, f, Surface.Soft);
-        LB(c, t, -2.4f, 2.6f, -2.2f, 2.4f, 7, -1.1f, Shade(f, 1.1f), Surface.Soft);
-        LB(c, t, -2.4f, 2.6f, -1.1f, -1.6f, 4.2f, 2.2f, Shade(f, 1.15f), Surface.Soft);
-        LB(c, t, 1.6f, 2.6f, -1.1f, 2.4f, 4.2f, 2.2f, Shade(f, 1.15f), Surface.Soft);
-        LB(c, t, -1.55f, 2.6f, -1.05f, 1.55f, 3.1f, 2.1f, Shade(f, 1.3f), Surface.Soft);
-        for (int i = -1; i <= 1; i += 2) for (int j = -1; j <= 1; j += 2) LB(c, t, i * 2 - .25f, 0, j * 1.8f - .25f, i * 2 + .25f, .5f, j * 1.8f + .25f, 0x3A261AFF);
-        Spot(c, t, .3f, 3.1f, .6f); Spot(c, t, -.8f, 7, -1.65f);
-        if (lamp) Lamps.Add(new Lamp { Pos = L(c, t, 0, 8.5f, 0), Color = new(.8f, .5f, .3f), Radius = 13 });
+        LB(c, o, -hw, Gap, -2.2f, hw, 2.6f, 2.2f, f, Surface.Soft);   // up on legs: room to crawl underneath
+        LB(c, o, -hw, 2.6f, -2.2f, hw, 7, -1.1f, Shade(f, 1.1f), Surface.Soft);
+        LB(c, o, -hw, 2.6f, -1.1f, -hw + .8f, 4.2f, 2.2f, Shade(f, 1.15f), Surface.Soft);
+        LB(c, o, hw - .8f, 2.6f, -1.1f, hw, 4.2f, 2.2f, Shade(f, 1.15f), Surface.Soft);
+        LB(c, o, -hw + .85f, 2.6f, -1.05f, hw - .85f, 3.1f, 2.1f, Shade(f, 1.3f), Surface.Soft);
+        for (int i = -1; i <= 1; i += 2) for (int j = -1; j <= 1; j += 2) LB(c, o, i * (hw - .4f) - .25f, 0, j * 1.8f - .25f, i * (hw - .4f) + .25f, Gap, j * 1.8f + .25f, 0x3A261AFF);
+        Spot(c, o, .3f, 3.1f, .6f); Spot(c, o, -.8f, 7, -1.65f); if (hw > 3) Spot(c, o, hw - 1.6f, 3.1f, .4f);
     }
 
     void Crates(Vector3 c)
@@ -288,45 +1456,306 @@ public class Level
         }
         Crate(-1.3f, 0, -1.2f, 2.6f); Crate(1.35f, 0, -1.1f, 2.4f); Crate(-1.2f, 0, 1.4f, 2f);
         Crate(-1.1f, 2.6f, -1.2f, 2.2f);
-        Spot(c, false, 1.4f, 2.4f, -1.1f); Spot(c, false, -1.2f, 2, 1.5f); Spot(c, false, -1.1f, 4.8f, -1.2f);
+        Spot(c, 0, 1.4f, 2.4f, -1.1f); Spot(c, 0, -1.2f, 2, 1.5f); Spot(c, 0, -1.1f, 4.8f, -1.2f);
     }
 
-    void Cabinet(Vector3 c, bool t)
+    void Cabinet(Vector3 c, int o)
     {
         uint w = Pick(Woods);
-        LB(c, t, -2.7f, 0, -1.3f, 2.7f, 3, 1.3f, w);
-        Prims.Add(new Prim(Shape.Box, L(c, t, 0, 3.02f, 0), t ? new(2.3f, .06f, 5.1f) : new(5.1f, .06f, 2.3f), 0x7B2F45FF));
+        LB(c, o, -2.7f, 0, -1.3f, 2.7f, 3, 1.3f, w);
+        Prims.Add(new Prim(Shape.Box, L(c, o, 0, 3.02f, 0), Sz(o, 5.1f, .06f, 2.3f), 0x7B2F45FF));
         // glass case, open along the front
-        LB(c, t, -2.7f, 3, -1.3f, 2.7f, 5.4f, -1.2f, 0x9FD0E0FF, glass: true);
-        LB(c, t, -2.7f, 3, -1.2f, -2.6f, 5.4f, 1.3f, 0x9FD0E0FF, glass: true);
-        LB(c, t, 2.6f, 3, -1.2f, 2.7f, 5.4f, 1.3f, 0x9FD0E0FF, glass: true);
-        LB(c, t, -2.7f, 5.4f, -1.3f, 2.7f, 5.6f, 1.3f, 0xB98B3EFF);
-        Lamps.Add(new Lamp { Pos = L(c, t, 0, 4.9f, 0), Color = new(.7f, .7f, .55f), Radius = 7 });
-        Spot(c, t, -1.7f, 3, -.2f); Spot(c, t, 0, 3, -.2f); Spot(c, t, 1.7f, 3, -.2f);
+        LB(c, o, -2.7f, 3, -1.3f, 2.7f, 5.4f, -1.2f, 0x9FD0E0FF, glass: true);
+        LB(c, o, -2.7f, 3, -1.2f, -2.6f, 5.4f, 1.3f, 0x9FD0E0FF, glass: true);
+        LB(c, o, 2.6f, 3, -1.2f, 2.7f, 5.4f, 1.3f, 0x9FD0E0FF, glass: true);
+        LB(c, o, -2.7f, 5.4f, -1.3f, 2.7f, 5.6f, 1.3f, 0xB98B3EFF);
+        Lamps.Add(new Lamp { Pos = L(c, o, 0, 4.9f, 0), Color = new(.7f, .7f, .55f), Radius = 7 });
+        Spot(c, o, -1.7f, 3, -.2f); Spot(c, o, 0, 3, -.2f); Spot(c, o, 1.7f, 3, -.2f);
     }
 
-    void Piano(Vector3 c, bool t, bool lamp)
+    void Piano(Vector3 c, int o, bool lamp)
     {
         const uint w = 0x2E2230FF;
-        LB(c, t, -2.7f, 0, -1.6f, 2.7f, 6.4f, 0, w);
-        LB(c, t, -2.7f, 2.6f, 0, 2.7f, 3.2f, 1.6f, w, Surface.Piano);
-        LB(c, t, -2.7f, 0, 1.1f, -2.2f, 2.6f, 1.6f, w); LB(c, t, 2.2f, 0, 1.1f, 2.7f, 2.6f, 1.6f, w);
+        LB(c, o, -2.7f, 0, -1.6f, 2.7f, 6.4f, 0, w);
+        LB(c, o, -2.7f, 2.6f, 0, 2.7f, 3.2f, 1.6f, w, Surface.Piano);
+        LB(c, o, -2.7f, 0, 1.1f, -2.2f, 2.6f, 1.6f, w); LB(c, o, 2.2f, 0, 1.1f, 2.7f, 2.6f, 1.6f, w);
         for (int i = 0; i < 14; i++)
         {
             float x = -2.45f + i * .377f;
-            Prims.Add(new Prim(Shape.Box, L(c, t, x, 3.22f, .85f), t ? new(1.3f, .1f, .35f) : new(.35f, .1f, 1.3f), 0xEFE8D8FF));
-            if (i % 7 is not (2 or 6)) Prims.Add(new Prim(Shape.Box, L(c, t, x + .19f, 3.3f, .55f), t ? new(.7f, .12f, .18f) : new(.18f, .12f, .7f), 0x18141AFF));
+            Prims.Add(new Prim(Shape.Box, L(c, o, x, 3.22f, .85f), Sz(o, .35f, .1f, 1.3f), 0xEFE8D8FF));
+            if (i % 7 is not (2 or 6)) Prims.Add(new Prim(Shape.Box, L(c, o, x + .19f, 3.3f, .6f), Sz(o, .18f, .12f, .7f), 0x18141AFF));
         }
-        if (lamp) TableLamp(L(c, t, 1.9f, 6.4f, -.8f));
-        Spot(c, t, -1.6f, 6.4f, -.8f); Spot(c, t, .3f, 6.4f, -.8f); Spot(c, t, 1.2f, 3.2f, .8f);
+        if (lamp) TableLamp(L(c, o, 1.9f, 6.4f, -.8f));
+        Spot(c, o, -1.6f, 6.4f, -.8f); Spot(c, o, .3f, 6.4f, -.8f); Spot(c, o, 1.2f, 3.2f, .8f);
+    }
+
+    void Fireplace(Vector3 c, int o)
+    {
+        const uint stone = 0x8C8478FF, marble = 0xD8D0C8FF, soot = 0x1A1414FF;
+        LB(c, o, -3.2f, 0, -1.3f, 3.2f, .3f, 1.6f, stone);                        // hearth
+        LB(c, o, -3.2f, .3f, -1.3f, -2f, 4f, .6f, marble); LB(c, o, 2f, .3f, -1.3f, 3.2f, 4f, .6f, marble);
+        LB(c, o, -3.2f, 4f, -1.3f, 3.2f, 5f, .6f, marble);                        // lintel
+        LB(c, o, -2f, .3f, -1.3f, 2f, 4f, -.9f, soot);                            // back of the firebox
+        LB(c, o, -3.5f, 5f, -1.3f, 3.5f, 5.45f, 1.1f, Pick(Woods));               // mantel shelf
+        LB(c, o, -2.6f, 5.45f, -1.3f, 2.6f, 12.5f, -.5f, Shade(stone, .9f));      // chimney breast
+        Vis(Shape.Box, L(c, o, 0, .55f, -.2f), Sz(o, 2.6f, .4f, .6f), 0x5A3420FF);
+        Vis(Shape.Box, L(c, o, 0, .85f, -.25f), Sz(o, 2.2f, .3f, .4f), 0xFF7A30FF, true);
+        Vis(Shape.Box, L(c, o, 0, 8.5f, -.45f), Sz(o, 3.2f, 2.4f, .12f), 0xB98B3EFF); // a mirror frame over the mantel
+        Vis(Shape.Box, L(c, o, 0, 8.5f, -.38f), Sz(o, 2.8f, 2f, .06f), 0x8FA8C0FF, true);
+        Lamps.Add(new Lamp { Pos = L(c, o, 0, 1.6f, .9f), Color = new(1.5f, .6f, .22f), Radius = 14 });
+        Spot(c, o, -2.5f, 5.45f, .4f); Spot(c, o, 0, 5.45f, .5f); Spot(c, o, 2.5f, 5.45f, .4f);
+    }
+
+    void Bed(Vector3 c, int o)
+    {
+        uint w = Pick(Woods), sheet = Pick(Cloths);
+        LB(c, o, -2.6f, 0, -3.8f, 2.6f, 6f, -3.4f, w);                           // headboard, against the wall
+        LB(c, o, -2.6f, 0, 3.2f, 2.6f, 3.6f, 3.6f, w);                            // footboard
+        LB(c, o, -2.5f, 0, -3.4f, 2.5f, 1.8f, 3.2f, Shade(w, .8f));
+        LB(c, o, -2.4f, 1.8f, -3.4f, 2.4f, 2.9f, 3.1f, 0xE8E0D0FF, Surface.Soft); // mattress muffles footsteps
+        Vis(Shape.Box, L(c, o, 0, 2.95f, .9f), Sz(o, 4.9f, .12f, 4.4f), sheet);
+        for (int i = -1; i <= 1; i += 2) Vis(Shape.Box, L(c, o, i * 1.15f, 3.2f, -2.7f), Sz(o, 1.9f, .5f, 1.1f), 0xF4F0E8FF);
+        Spot(c, o, -1.2f, 2.9f, .6f); Spot(c, o, 1.2f, 2.9f, 1.9f); Spot(c, o, 0, 6f, -3.6f);
+    }
+
+    void Wardrobe(Vector3 c, int o)
+    {
+        uint w = Pick(Woods);
+        LB(c, o, -2.5f, 0, -1.2f, 2.5f, 9.2f, 1.2f, w);
+        LB(c, o, -2.7f, 9.2f, -1.3f, 2.7f, 9.6f, 1.35f, Shade(w, .8f));
+        for (int i = -1; i <= 1; i += 2)
+        {
+            Vis(Shape.Box, L(c, o, i * 1.22f, 4.8f, 1.22f), Sz(o, 2.2f, 8f, .06f), Shade(w, 1.15f));
+            Vis(Shape.Sphere, L(c, o, i * .3f, 4.8f, 1.32f), new(.25f, .25f, .25f), 0xE2B34CFF);
+        }
+        Spot(c, o, R(-1.5f, 1.5f), 9.6f, 0);
+    }
+
+    /// <summary>Chair and table sizes, kept in real proportion: a 46cm seat 42cm across, a 96cm back, a 76cm table top.</summary>
+    public const float ChairSeat = 2.3f, ChairW = 2.1f, ChairBack = 4.8f, TableH = 3.8f;
+    /// <summary>Clearance under chairs, sofas and benches: more than a crouching bunny (Player.CrouchH), less than a standing one.</summary>
+    public const float Gap = .65f;
+    void Chair(Vector3 c, int o)
+    {
+        uint w = Pick(Woods), cloth = Pick(Cloths);
+        // A slipcovered chair: the skirt hangs down to Gap off the floor, so a crouching bunny can crawl in between the
+        // short legs, but nobody standing fits. The skirt is solid, so a climb up the side goes straight onto the seat.
+        const float s = ChairW / 2, seat = ChairSeat;
+        for (int i = -1; i <= 1; i += 2) for (int j = -1; j <= 1; j += 2) LB(c, o, i * (s - .2f) - .13f, 0, j * (s - .2f) - .13f, i * (s - .2f) + .13f, Gap, j * (s - .2f) + .13f, Shade(w, .8f));
+        LB(c, o, -s, Gap, -s, s, seat - .3f, s, Shade(cloth, .85f), Surface.Soft);
+        LB(c, o, -s, seat - .3f, -s, s, seat, s, w);
+        Vis(Shape.Box, L(c, o, 0, seat + .07f, .12f), Sz(o, ChairW - .3f, .14f, ChairW - .5f), cloth);
+        LB(c, o, -s, seat, -s, s, ChairBack, -s + .26f, w);   // back to about twice the seat height
+        if (rng.Next(2) == 0) Spot(c, o, 0, seat, .2f);
+    }
+
+    void Plant(Vector3 c)
+    {
+        Block(c - new Vector3(.75f, 0, .75f), c + new Vector3(.75f, 1.6f, .75f), 0, visible: false);
+        Vis(Shape.Cylinder, c + new Vector3(0, .8f, 0), new(1.5f, 1.6f, 1.5f), Pick(new uint[] { 0xB0603AFF, 0x3E5A7AFF, 0xD8D0C0FF }), taper: 1.15f);
+        uint g = Shade(0x3F6A35FF, R(.8f, 1.2f));
+        for (int k = 0; k < 5; k++)
+        {
+            float a = k * 1.26f + R(0, .5f), r = k == 0 ? 0 : .55f;
+            Vis(Shape.Sphere, c + new Vector3(MathF.Sin(a) * r, 2.3f + R(0, 1.6f), MathF.Cos(a) * r), new(1.2f, R(1.2f, 2f), 1.2f), Shade(g, R(.85f, 1.15f)));
+        }
+    }
+
+    void FloorLamp(Vector3 c, bool light)
+    {
+        Block(c - new Vector3(.35f, 0, .35f), c + new Vector3(.35f, 6.2f, .35f), 0, visible: false);
+        Vis(Shape.Cylinder, c + new Vector3(0, .1f, 0), new(1.2f, .2f, 1.2f), 0xB98B3EFF);
+        Vis(Shape.Cylinder, c + new Vector3(0, 3.2f, 0), new(.18f, 6.2f, .18f), 0xB98B3EFF);
+        Vis(Shape.Cylinder, c + new Vector3(0, 6.7f, 0), new(1.9f, 1.2f, 1.9f), 0xFFC97AFF, true, .6f);
+        if (light) Lamps.Add(new Lamp { Pos = c + new Vector3(0, 6.6f, 0), Color = new(1.2f, .78f, .4f), Radius = 15 });
+    }
+
+    void Billiard(Vector3 c, int o)
+    {
+        const uint w = 0x5A3420FF, felt = 0x2E7A4AFF;
+        // A solid, panelled base so the sides can be climbed.
+        LB(c, o, -4.8f, 0, -2.8f, 4.8f, 3.8f, 2.8f, Shade(w, .85f));
+        Vis(Shape.Box, L(c, o, 0, 3.5f, 0), Sz(o, 9.7f, .6f, 5.7f), w);
+        for (int i = -1; i <= 1; i += 2) for (int j = -1; j <= 1; j += 2) Vis(Shape.Box, L(c, o, i * 4.5f, 1.6f, j * 2.5f), new(.7f, 3.2f, .7f), w);
+        LB(c, o, -4.4f, 3.8f, -2.4f, 4.4f, 3.9f, 2.4f, felt);
+        LB(c, o, -4.8f, 3.8f, -2.8f, 4.8f, 4.25f, -2.4f, w); LB(c, o, -4.8f, 3.8f, 2.4f, 4.8f, 4.25f, 2.8f, w);
+        LB(c, o, -4.8f, 3.8f, -2.4f, -4.4f, 4.25f, 2.4f, w); LB(c, o, 4.4f, 3.8f, -2.4f, 4.8f, 4.25f, 2.4f, w);
+        uint[] balls = { 0xF4F0E8FF, 0xD83A3AFF, 0xF2C230FF, 0x2A5AC8FF, 0x1A1A1AFF };
+        for (int k = 0; k < 5; k++) Vis(Shape.Sphere, L(c, o, R(-3.5f, 3.5f), 4.1f, R(-1.8f, 1.8f)), new(.38f, .38f, .38f), balls[k]);
+        // a hanging lamp over the table
+        Vis(Shape.Cylinder, c + new Vector3(0, 11.5f, 0), new(.08f, 6, .08f), 0x2A2A2AFF);
+        Vis(Shape.Box, c + new Vector3(0, 8.4f, 0), Sz(o, 5f, .5f, 1.4f), 0x2E5A3AFF);
+        Vis(Shape.Box, c + new Vector3(0, 8.1f, 0), Sz(o, 4.6f, .12f, 1.1f), 0xFFD08AFF, true);
+        Lamps.Add(new Lamp { Pos = c + new Vector3(0, 7.6f, 0), Color = new(1.1f, .9f, .55f), Radius = 12 });
+        Spot(c, o, -2.6f, 3.9f, .4f); Spot(c, o, .2f, 3.9f, -1f); Spot(c, o, 2.8f, 3.9f, .9f);
+    }
+
+    void DiningTable(Vector3 c, int o, float len, bool lamp)
+    {
+        uint w = Pick(Woods); const float h = TableH, b = 2.2f; float a = len / 2;
+        LB(c, o, -a, h - .45f, -b, a, h, b, w);
+        foreach (float x in len > 8 ? new[] { -a + .3f, 0, a - .3f } : new[] { -a + .3f, a - .3f })
+            for (int j = -1; j <= 1; j += 2) LB(c, o, x - .28f, 0, j * (b - .3f) - .28f, x + .28f, h - .45f, j * (b - .3f) + .28f, Shade(w, .8f));
+        Prims.Add(new Prim(Shape.Box, L(c, o, 0, h + .01f, 0), Sz(o, len - .6f, .06f, 1.6f), Pick(Cloths)));
+        if (lamp) TableLamp(L(c, o, 0, h, 0));
+        for (float x = -a + 1.2f; x < a - .6f; x += 2.4f) if (!lamp || MathF.Abs(x) > 1) Spot(c, o, x, h, rng.Next(2) == 0 ? -1.1f : 1.1f);
+    }
+
+    void LowTable(Vector3 c, int o)
+    {
+        uint w = Pick(Woods); const float h = 2.3f;
+        LB(c, o, -2, h - .3f, -1.3f, 2, h, 1.3f, w);
+        for (int i = -1; i <= 1; i += 2) for (int j = -1; j <= 1; j += 2) LB(c, o, i * 1.7f - .2f, 0, j * 1f - .2f, i * 1.7f + .2f, h - .3f, j * 1f + .2f, Shade(w, .8f));
+        Spot(c, o, -1, h, 0); Spot(c, o, 1, h, .3f);
+    }
+
+    // ---- museum exhibits -------------------------------------------------------------------
+    const uint Marble = 0xB4AEA2FF, MarbleDark = 0x8A8478FF, Gold = 0xD8A838FF;
+
+    /// <summary>A marble plinth with an artefact on top; loot sits beside it.</summary>
+    void Plinth(Vector3 c, int o, bool lamp)
+    {
+        LB(c, o, -1.05f, 0, -1.05f, 1.05f, 3.4f, 1.05f, Marble);
+        Vis(Shape.Box, L(c, o, 0, .2f, 0), new(2.5f, .4f, 2.5f), MarbleDark);
+        Vis(Shape.Box, L(c, o, 0, 3.5f, 0), new(2.4f, .2f, 2.4f), MarbleDark);
+        Block(L(c, o, 0, 3.4f, 0) - new Vector3(1.2f, 0, 1.2f), L(c, o, 0, 3.6f, 0) + new Vector3(1.2f, 0, 1.2f), 0, visible: false);
+        // Collides as wide as its top slab all the way down, so climbing the column never catches under the slab's edge.
+        Block(L(c, o, 0, 0, 0) - new Vector3(1.2f, 0, 1.2f), L(c, o, 0, 3.4f, 0) + new Vector3(1.2f, 0, 1.2f), 0, visible: false);
+        var a = L(c, o, 0, 3.6f, -.45f);
+        switch (rng.Next(4))
+        {
+            case 0: // amphora
+                Vis(Shape.Sphere, a + new Vector3(0, .7f, 0), new(1f, 1.2f, 1f), 0xB0603AFF);
+                Vis(Shape.Cylinder, a + new Vector3(0, 1.45f, 0), new(.4f, .6f, .4f), 0xB0603AFF, taper: 1.4f);
+                Vis(Shape.Torus, a + new Vector3(0, .9f, 0), new(1.02f, .1f, 1.02f), 0x2A1A14FF); break;
+            case 1: // marble bust
+                Vis(Shape.Box, a + new Vector3(0, .2f, 0), new(.7f, .4f, .7f), MarbleDark);
+                Vis(Shape.Sphere, a + new Vector3(0, .65f, 0), new(1.1f, .6f, .7f), Marble);
+                Vis(Shape.Sphere, a + new Vector3(0, 1.25f, 0), new(.6f, .75f, .65f), Marble); break;
+            case 2: // blue-and-white vase
+                Vis(Shape.Cylinder, a + new Vector3(0, .65f, 0), new(.8f, 1.3f, .8f), 0xE8ECF2FF, taper: .65f);
+                Vis(Shape.Torus, a + new Vector3(0, .5f, 0), new(.82f, .12f, .82f), 0x2E4E9AFF);
+                Vis(Shape.Torus, a + new Vector3(0, 1f, 0), new(.66f, .1f, .66f), 0x2E4E9AFF); break;
+            default: // gold mask on a stand
+                Vis(Shape.Cylinder, a + new Vector3(0, .4f, 0), new(.15f, .8f, .15f), 0x2A2A2AFF);
+                Vis(Shape.Sphere, a + new Vector3(0, 1.05f, 0), new(.8f, 1f, .35f), Gold); break;
+        }
+        // brass label
+        Vis(Shape.Box, L(c, o, 0, 2.6f, 1.07f), Sz(o, .9f, .4f, .04f), 0xC8A040FF);
+        if (lamp) Lamps.Add(new Lamp { Pos = L(c, o, 0, 6.5f, .5f), Color = new(.8f, .7f, .5f), Radius = 6 });
+        Spot(c, o, 0, 3.6f, .55f);
+    }
+
+    /// <summary>A marble figure on a pedestal. The figure can be climbed to a prize on its head.</summary>
+    void Statue(Vector3 c, int o)
+    {
+        LB(c, o, -1.6f, 0, -1.6f, 1.6f, 3f, 1.6f, MarbleDark);
+        LB(c, o, -1.75f, 3f, -1.75f, 1.75f, 3.2f, 1.75f, Marble);
+        Block(L(c, o, 0, 3.2f, 0) - new Vector3(.7f, 0, .7f), L(c, o, 0, 9.4f, 0) + new Vector3(.7f, 0, .7f), 0, visible: false);
+        var b = L(c, o, 0, 3.2f, 0); var fwd = L(Vector3.Zero, o, 0, 0, 1); var rt = L(Vector3.Zero, o, 1, 0, 0);
+        for (int s = -1; s <= 1; s += 2) Vis(Shape.Cylinder, b + rt * (s * .32f) + new Vector3(0, 1.3f, 0), new(.5f, 2.6f, .5f), Marble, taper: .8f);
+        Vis(Shape.Cylinder, b + new Vector3(0, 3.6f, 0), new(1.3f, 2.4f, .9f), Marble, taper: 1.25f);            // torso
+        Vis(Shape.Sphere, b + new Vector3(0, 4.9f, 0), new(1.5f, .5f, .9f), Marble);                              // shoulders
+        Vis(Shape.Sphere, b + new Vector3(0, 5.65f, 0), new(.75f, .9f, .8f), Marble);                              // head
+        Vis(Shape.Cylinder, b + rt * .85f + new Vector3(0, 4.1f, 0), new(.32f, 1.9f, .32f), Marble);             // arm down
+        Vis(Shape.Cylinder, b - rt * .85f + fwd * .3f + new Vector3(0, 5.3f, 0), new(.3f, 1.8f, .3f), Marble);   // arm raised
+        Vis(Shape.Sphere, b - rt * .85f + fwd * .3f + new Vector3(0, 6.35f, 0), new(.45f, .45f, .45f), Gold);    // holding a golden orb
+        Vis(Shape.Box, b + fwd * .1f + new Vector3(0, 2.6f, 0), new(1.4f, 1.2f, 1.1f), Shade(Marble, .95f));     // drape
+        Vis(Shape.Box, L(c, o, 0, 2.2f, 1.62f), Sz(o, 1.2f, .45f, .04f), 0xC8A040FF);
+        Spot(c, o, -1.1f, 3.2f, 1.1f); Spot(c, o, 0, 9.4f, 0);
+    }
+
+    /// <summary>A suit of armour on a low stand, holding a shield and a spear.</summary>
+    void Armour(Vector3 c, int o)
+    {
+        const uint steel = 0xA8B0BAFF, darkSteel = 0x6A7078FF;
+        LB(c, o, -1.05f, 0, -1.05f, 1.05f, .5f, 1.05f, 0x4A3428FF);
+        Block(L(c, o, 0, .5f, 0) - new Vector3(.7f, 0, .7f), L(c, o, 0, 7.4f, 0) + new Vector3(.7f, 0, .7f), 0, visible: false);
+        var b = L(c, o, 0, .5f, 0); var fwd = L(Vector3.Zero, o, 0, 0, 1); var rt = L(Vector3.Zero, o, 1, 0, 0);
+        for (int s = -1; s <= 1; s += 2)
+        {
+            Vis(Shape.Cylinder, b + rt * (s * .35f) + new Vector3(0, 1.5f, 0), new(.5f, 3f, .5f), steel);
+            Vis(Shape.Sphere, b + rt * (s * .35f) + new Vector3(0, 1.6f, 0), new(.55f, .45f, .55f), darkSteel);   // knees
+            Vis(Shape.Sphere, b + rt * (s * .95f) + new Vector3(0, 4.9f, 0), new(.7f, .55f, .7f), steel);         // pauldrons
+        }
+        Vis(Shape.Cylinder, b + new Vector3(0, 4.1f, 0), new(1.4f, 2.2f, 1f), steel, taper: 1.2f);
+        Vis(Shape.Cylinder, b + new Vector3(0, 6f, 0), new(.75f, 1.1f, .8f), steel);                                    // helmet
+        Vis(Shape.Box, b + fwd * .38f + new Vector3(0, 6.05f, 0), new(.5f, .1f, .1f), 0x1A1A1AFF);                      // visor slit
+        Vis(Shape.Sphere, b + new Vector3(0, 6.7f, 0) - fwd * .2f, new(.3f, .6f, .8f), 0xB0303AFF);                       // plume
+        Vis(Shape.Box, b - rt * .95f + fwd * .45f + new Vector3(0, 3.5f, 0), Sz(o, .15f, 1.8f, 1.2f), Pick(new uint[] { 0x9C2F3AFF, 0x2F4E8AFF }));
+        Vis(Shape.Cylinder, b + rt * .95f + fwd * .3f + new Vector3(0, 4.2f, 0), new(.12f, 8.4f, .12f), 0x5A3A22FF);
+        Vis(Shape.Cylinder, b + rt * .95f + fwd * .3f + new Vector3(0, 8.6f, 0), new(.3f, .6f, .3f), steel, taper: .05f);
+        Spot(c, o, 0, 7.4f, 0);
+    }
+
+    /// <summary>A painted sarcophagus on a low dais.</summary>
+    void Sarcophagus(Vector3 c, int o)
+    {
+        LB(c, o, -3.8f, 0, -1.8f, 3.8f, .3f, 1.8f, 0x8A8478FF);
+        LB(c, o, -3.2f, .3f, -1.25f, 3.2f, 2.6f, 1.25f, 0x2E4E8AFF);
+        for (int k = 0; k < 5; k++) Vis(Shape.Box, L(c, o, -2.4f + k * 1.2f, 1.45f, 0), Sz(o, .25f, 2.32f, 2.56f), Gold);
+        LB(c, o, -3.3f, 2.6f, -1.35f, 3.3f, 3.1f, 1.35f, Gold);
+        Vis(Shape.Sphere, L(c, o, 2.4f, 3.2f, 0), Sz(o, 1.3f, .4f, 1.6f), 0xE8B848FF);                // the face
+        Vis(Shape.Box, L(c, o, 2.4f, 3.3f, 0), Sz(o, .7f, .12f, .9f), 0x2E4E8AFF);
+        Spot(c, o, -2f, 3.1f, .2f); Spot(c, o, 0, 3.1f, -.3f); Spot(c, o, 1, 3.1f, .4f);
+    }
+
+    /// <summary>A dinosaur skeleton on a dais. Its tail steps down to the floor, so you can walk up its back to the skull.</summary>
+    void Skeleton(Vector3 c, int o)
+    {
+        const uint bone = 0xE0D4B8FF, boneDark = 0xB8A888FF;
+        LB(c, o, -6.6f, 0, -3, 6.6f, .6f, 3, 0x5A5450FF);
+        Vis(Shape.Box, L(c, o, 0, .65f, 0), Sz(o, 13f, .1f, 5.8f), 0x6A6460FF);
+        // legs
+        foreach (float x in new[] { -2.4f, 2.2f }) for (int s = -1; s <= 1; s += 2)
+        {
+            LB(c, o, x - .3f, .6f, s * 1.1f - .3f, x + .3f, 5.4f, s * 1.1f + .3f, bone);
+            Vis(Shape.Box, L(c, o, x + .5f, .8f, s * 1.1f), Sz(o, 1.4f, .3f, .5f), boneDark);
+        }
+        // spine you can walk along, and ribs around it
+        LB(c, o, -4.2f, 5.4f, -.45f, 3.6f, 6.1f, .45f, bone);
+        for (float x = -3.4f; x <= 2.9f; x += .7f)
+            Vis(Shape.Torus, L(c, o, x, 4.9f, 0), new(2.3f, .14f, 2.6f), boneDark, rot: o % 2 == 0 ? new Vector3(0, 0, 90) : new Vector3(90, 0, 0));
+        // the tail steps down towards the floor at the back
+        for (int k = 0; k < 6; k++)
+        {
+            float x0 = -4.2f - (k + 1) * .4f, top = 5.4f - k * .8f;
+            LB(c, o, x0, .6f, -.3f, x0 + .4f, top, .3f, k % 2 == 0 ? bone : boneDark);
+        }
+        // neck climbing to the skull at the front
+        for (int k = 0; k < 3; k++) LB(c, o, 3.6f + k * .5f, 5.4f, -.35f, 4.1f + k * .5f, 6.8f + k * .7f, .35f, bone);
+        LB(c, o, 5.1f, 7.6f, -.7f, 6.5f, 8.6f, .7f, bone);
+        Vis(Shape.Box, L(c, o, 6.1f, 7.4f, 0), Sz(o, 1.2f, .3f, 1.1f), boneDark);                                  // jaw
+        for (int s = -1; s <= 1; s += 2) Vis(Shape.Sphere, L(c, o, 5.8f, 8.25f, s * .72f), new(.35f, .35f, .35f), 0x2A2420FF);
+        // little arms
+        for (int s = -1; s <= 1; s += 2) Vis(Shape.Cylinder, L(c, o, 3.2f, 4.6f, s * .7f), new(.2f, 1.2f, .2f), bone);
+        Vis(Shape.Box, L(c, o, 0, .5f, 3.05f), Sz(o, 1.6f, .5f, .04f), 0xC8A040FF);
+        Spot(c, o, -5.5f, .6f, 1.8f); Spot(c, o, 4.8f, .6f, -2f); Spot(c, o, -1, 6.1f, 0); Spot(c, o, 5.8f, 8.6f, 0);
+    }
+
+    /// <summary>A gallery bench, padded on top.</summary>
+    void Bench(Vector3 c, int o)
+    {
+        for (int i = -1; i <= 1; i += 2) for (int j = -1; j <= 1; j += 2) LB(c, o, i * 2.25f - .2f, 0, j * .65f - .2f, i * 2.25f + .2f, Gap, j * .65f + .2f, 0x2A1E18FF);
+        LB(c, o, -2.5f, Gap, -.9f, 2.5f, 1.6f, .9f, 0x3A2A22FF);
+        LB(c, o, -2.4f, 1.6f, -.8f, 2.4f, 1.88f, .8f, 0x7A2A34FF, Surface.Soft);
+        Spot(c, o, R(-1.5f, 1.5f), 1.88f, 0);
+    }
+
+    void Nightstand(Vector3 c, int o, bool lamp)
+    {
+        uint w = Pick(Woods);
+        LB(c, o, -.9f, 0, -.9f, .9f, 2.6f, .9f, w);
+        Vis(Shape.Box, L(c, o, 0, 1.8f, .92f), Sz(o, 1.4f, .6f, .06f), Shade(w, 1.2f));
+        if (lamp) TableLamp(L(c, o, 0, 2.6f, 0)); else Spot(c, o, 0, 2.6f, 0);
     }
 
     // ---- queries -------------------------------------------------------------------------
     void BRange(in Box b, out int x0, out int x1, out int z0, out int z1)
     {
         int I(float v, int n) => Math.Clamp((int)MathF.Floor(v / Bk) + 1, 0, n - 1);
-        x0 = I(b.Min.X, buckets.GetLength(0)); x1 = I(b.Max.X, buckets.GetLength(0));
-        z0 = I(b.Min.Z, buckets.GetLength(1)); z1 = I(b.Max.Z, buckets.GetLength(1));
+        x0 = I(b.Min.X - MinX, buckets.GetLength(0)); x1 = I(b.Max.X - MinX, buckets.GetLength(0));
+        z0 = I(b.Min.Z - MinZ, buckets.GetLength(1)); z1 = I(b.Max.Z - MinZ, buckets.GetLength(1));
     }
 
     public Solid? Hit(in Box b)
@@ -340,11 +1769,14 @@ public class Level
     public bool Any(in Box b) => Hit(b) != null;
 
     /// <summary>Distance to the first solid along the ray, or max.</summary>
-    public float Ray(Vector3 o, Vector3 dir, float max)
+    public float Ray(Vector3 o, Vector3 dir, float max, bool throughGlass = false)
     {
-        float best = max;
-        foreach (var s in Solids)
+        // Only test solids in the buckets the ray's bounding box touches; Mark skips ones listed in several buckets.
+        var end = o + dir * max; BRange(new Box(Vector3.Min(o, end), Vector3.Max(o, end)), out int x0, out int x1, out int z0, out int z1);
+        float best = max; stamp++;
+        for (int bi = x0; bi <= x1; bi++) for (int bj = z0; bj <= z1; bj++) foreach (var s in buckets[bi, bj])
         {
+            if (s.Mark == stamp) continue; s.Mark = stamp; if (throughGlass && s.Glass) continue;
             float t0 = 0, t1 = best; bool ok = true;
             for (int a = 0; a < 3 && ok; a++)
             {
@@ -357,15 +1789,44 @@ public class Level
         }
         return best;
     }
-    public bool Sees(Vector3 a, Vector3 b) { var d = b - a; float l = d.Length(); return l < .01f || Ray(a, d / l, l) >= l - .02f; }
+    public bool Sees(Vector3 a, Vector3 b, bool throughGlass = false) { var d = b - a; float l = d.Length(); return l < .01f || Ray(a, d / l, l, throughGlass) >= l - .02f; }
     public bool OnRug(Vector3 p) { foreach (var r in Rugs) if (p.X > r.x0 && p.X < r.x1 && p.Z > r.z0 && p.Z < r.z1) return p.Y < .3f; return false; }
+    /// <summary>True once through an outside wall.</summary>
+    public bool Inside(Vector3 p) => p.X > 0 && p.X < W && p.Z > 0 && p.Z < HouseD;
+    /// <summary>What to call a spot in the grounds.</summary>
+    public string OutsideName(Vector3 p) => p.Z > HouseD ? (Museum ? "Museum plaza" : "Front garden") : p.Z < 0 ? (Museum ? "Loading yard" : "Back garden") : (Museum ? "Side courtyard" : "Side garden");
+    public Room? RoomAt(Vector3 p) { foreach (var r in Rooms) if (r.Contains(p, .3f)) return r; return null; }
+    public static Vector3 RandomPoint(Random r, Room room) => new(room.X0 + 2 + r.NextSingle() * (room.X1 - room.X0 - 4), 0, room.Z0 + 2 + r.NextSingle() * (room.Z1 - room.Z0 - 4));
 
     // ---- navigation ----------------------------------------------------------------------
     public bool Free(int x, int z) => x >= 0 && z >= 0 && x < Gw && z < Gd && !Blocked[x, z];
-    public Vector3 NearestFree(Vector3 p)
+    bool Free(int x, int z, bool tall) => x >= 0 && z >= 0 && x < Gw && z < Gd && !(tall ? TallBlocked : Blocked)[x, z];
+
+    /// <summary>Blocks little enclosed patches of floor (under a dining table ringed by chairs, say) that a vacuum could
+    /// never drive to, so it never picks one as a goal. Anything bigger is left alone for the self-test to report.</summary>
+    void FillPockets(int max)
     {
-        float best = 1e9f; Vector3 r = p;
-        for (int x = 0; x < Gw; x++) for (int z = 0; z < Gd; z++) if (!Blocked[x, z])
+        var seen = new bool[Gw, Gd]; var q = new Queue<(int, int)>(); var comp = new List<(int x, int z)>();
+        for (int x0 = 0; x0 < Gw; x0++) for (int z0 = 0; z0 < Gd; z0++)
+        {
+            if (Blocked[x0, z0] || seen[x0, z0]) continue;
+            comp.Clear(); seen[x0, z0] = true; q.Enqueue((x0, z0));
+            while (q.TryDequeue(out var c))
+            {
+                comp.Add(c);
+                foreach (var (dx, dz) in new[] { (1, 0), (-1, 0), (0, 1), (0, -1) })
+                {
+                    int x = c.Item1 + dx, z = c.Item2 + dz;
+                    if (Free(x, z) && !seen[x, z]) { seen[x, z] = true; q.Enqueue((x, z)); }
+                }
+            }
+            if (comp.Count < max) foreach (var (x, z) in comp) Blocked[x, z] = true;
+        }
+    }
+    public Vector3 NearestFree(Vector3 p, bool tall = false)
+    {
+        float best = 1e9f; Vector3 r = p; var grid = tall ? TallBlocked : Blocked;
+        for (int x = 0; x < Gw; x++) for (int z = 0; z < Gd; z++) if (!grid[x, z])
         {
             float d = (x + .5f - p.X) * (x + .5f - p.X) + (z + .5f - p.Z) * (z + .5f - p.Z);
             if (d < best) { best = d; r = new(x + .5f, 0, z + .5f); }
@@ -373,9 +1834,62 @@ public class Level
         return r;
     }
 
-    public List<Vector3> Path(Vector3 from, Vector3 to)
+    // ---- the cat's grid -------------------------------------------------------------------
+    public bool CatFree(int x, int z) => x >= 0 && z >= 0 && x < Cw && z < Cd && !CatBlocked[x, z];
+    public bool CatFree(Vector3 p) => CatFree((int)MathF.Floor(p.X - MinX), (int)MathF.Floor(p.Z - MinZ));
+    Vector3 CatCell(int x, int z) => new(MinX + x + .5f, 0, MinZ + z + .5f);
+    /// <summary>The nearest free cell, searched in rings outwards.</summary>
+    public Vector3 CatNearestFree(Vector3 p)
     {
-        var s = NearestFree(from); var g = NearestFree(to);
+        int cx = (int)MathF.Floor(p.X - MinX), cz = (int)MathF.Floor(p.Z - MinZ);
+        for (int r = 0; r < Math.Max(Cw, Cd); r++)
+        {
+            float best = 1e9f; Vector3 res = default;
+            for (int x = cx - r; x <= cx + r; x++) for (int z = cz - r; z <= cz + r; z++)
+            {
+                if (Math.Max(Math.Abs(x - cx), Math.Abs(z - cz)) != r || !CatFree(x, z)) continue;
+                var c = CatCell(x, z); float d = Vector2.DistanceSquared(new(c.X, c.Z), new(p.X, p.Z)); if (d < best) { best = d; res = c; }
+            }
+            if (best < 1e9f) return res;
+        }
+        return p;
+    }
+    public List<Vector3> CatPath(Vector3 from, Vector3 to)
+    {
+        var s = CatNearestFree(from); var g = CatNearestFree(to);
+        int Ix(Vector3 v) => (int)MathF.Floor(v.X - MinX) + (int)MathF.Floor(v.Z - MinZ) * Cw;
+        int si = Ix(s), gi = Ix(g), n = Cw * Cd;
+        var cost = new float[n]; Array.Fill(cost, 1e9f); var prev = new int[n]; Array.Fill(prev, -1);
+        var q = new PriorityQueue<int, float>(); cost[si] = 0; q.Enqueue(si, 0);
+        while (q.TryDequeue(out int c, out _) && c != gi)
+        {
+            int cx = c % Cw, cz = c / Cw;
+            for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++)
+            {
+                if ((dx | dz) == 0 || !CatFree(cx + dx, cz + dz) || !CatFree(cx + dx, cz) || !CatFree(cx, cz + dz)) continue;
+                int m = cx + dx + (cz + dz) * Cw; float nc = cost[c] + (dx != 0 && dz != 0 ? 1.414f : 1);
+                if (nc >= cost[m]) continue;
+                cost[m] = nc; prev[m] = c; q.Enqueue(m, nc + Vector2.Distance(new(cx + dx, cz + dz), new(gi % Cw, gi / Cw)));
+            }
+        }
+        var path = new List<Vector3>(); if (gi != si && prev[gi] < 0) return path;
+        for (int c = gi; c >= 0; c = prev[c]) path.Add(CatCell(c % Cw, c / Cw));
+        path.Reverse(); return path;
+    }
+    /// <summary>Areas the cat makes its rounds of: every room, plus the front garden, both sides and the back.</summary>
+    public List<(string Name, float X0, float Z0, float X1, float Z1)> CatZones()
+    {
+        var l = Rooms.Select(r => (r.Name, r.X0, r.Z0, r.X1, r.Z1)).ToList();
+        l.Add((OutsideName(new(W / 2, 0, D - 1)), MinX + 2, HouseD + 2, MaxX - 2, D - 2));
+        l.Add((OutsideName(new(W / 2, 0, -5)), MinX + 2, MinZ + 2, MaxX - 2, -2));
+        l.Add(("West side", MinX + 2, 0, -2, HouseD));
+        l.Add(("East side", W + 2, 0, MaxX - 2, HouseD));
+        return l;
+    }
+
+    public List<Vector3> Path(Vector3 from, Vector3 to, bool tall = false)
+    {
+        var s = NearestFree(from, tall); var g = NearestFree(to, tall);
         int si = (int)s.X + (int)s.Z * Gw, gi = (int)g.X + (int)g.Z * Gw, n = Gw * Gd;
         var cost = new float[n]; Array.Fill(cost, 1e9f); var prev = new int[n]; Array.Fill(prev, -1);
         var q = new PriorityQueue<int, float>(); cost[si] = 0; q.Enqueue(si, 0);
@@ -384,7 +1898,7 @@ public class Level
             int cx = c % Gw, cz = c / Gw;
             for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++)
             {
-                if ((dx | dz) == 0 || !Free(cx + dx, cz + dz) || !Free(cx + dx, cz) || !Free(cx, cz + dz)) continue;
+                if ((dx | dz) == 0 || !Free(cx + dx, cz + dz, tall) || !Free(cx + dx, cz, tall) || !Free(cx, cz + dz, tall)) continue;
                 int m = cx + dx + (cz + dz) * Gw; float nc = cost[c] + (dx != 0 && dz != 0 ? 1.414f : 1);
                 if (nc >= cost[m]) continue;
                 cost[m] = nc; prev[m] = c; q.Enqueue(m, nc + Vector2.Distance(new(cx + dx, cz + dz), new(gi % Gw, gi / Gw)));
