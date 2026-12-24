@@ -439,6 +439,7 @@ public class Game
         joining = Task.Run(() => SecureLink.Connect(addr, port, room, pw));
     }
 
+    List<string>? lobbyIps; float lobbyIpsAt;
     void Lobby(float W, float H, float s)
     {
         DrawRectangle(0, 0, (int)W, (int)H, Fade(Ink, .82f)); float x = W / 2 - 420 * s;
@@ -452,17 +453,20 @@ public class Game
             return;
         }
         if (host == null) { Go(Screen.Online); return; }
-        var ips = NetHost.LocalAddresses(); string addr = ips.FirstOrDefault() ?? "your-address";
+        if (lobbyIps == null || time - lobbyIpsAt > 5) { lobbyIps = NetHost.LocalAddresses(); lobbyIpsAt = time; }
+        var ips = lobbyIps; string? pub = host.Net.PublicAddress;
+        // Friends on the internet need the public address; the link uses it once the router has agreed to forward the port.
+        string addr = pub ?? ips.FirstOrDefault() ?? "your-address", link = Net.Link(addr, host.Net.Port, host.Net.Room);
         Text($"ROOM: {host.Net.Room}", x, 50 * s, 46 * s, Gold);
         Text($"{host.Players} of {World.MaxPlayers} players in: you (player 1){string.Concat(Enumerable.Range(2, host.Guests).Select(i => $", player {i}"))}", x, 112 * s, 20 * s, Paper);
-        Text($"Same network: join at {(ips.Count > 0 ? string.Join(" or ", ips.Select(i => port(i))) : "this PC's address")}", x, 150 * s, 20 * s, Paper);
-        Text($"Join link: {Net.Link(addr, host.Net.Port, host.Net.Room)}   (send the password separately)", x, 178 * s, 20 * s, Mint);
-        Text($"Over the internet: forward TCP port {host.Net.Port} on your router to this PC and give friends", x, 216 * s, 20 * s, Dim);
-        Text("your public address instead (your router's status page shows it).", x, 242 * s, 20 * s, Dim);
+        Text(pub != null ? $"Over the internet: join at {port(pub)}" : $"Over the internet: {host.Net.Forwarding}", x, 150 * s, 20 * s, pub != null ? Paper : Gold);
+        if (pub == null && host.Net.Forwarding.Contains("by hand")) Text($"(Forward TCP port {host.Net.Port} to {ips.FirstOrDefault() ?? "this PC"} in your router's settings, then use its public address.)", x, 174 * s, 20 * s, Dim);
+        Text($"Same house or network: join at {(ips.Count > 0 ? string.Join(" or ", ips.Take(2).Select(i => port(i))) : "this PC's address")}", x, 202 * s, 20 * s, Paper);
+        Text($"Join link: {link}   (send the password separately)", x, 236 * s, 20 * s, Mint);
         int c = Menu(x, 290 * s, $"Start night {save.Night}", $"Start the museum heist (night {MuseumNight} difficulty)", "Copy the join link", "Close the room");
         if (netMsg != "") Text(netMsg, x, 500 * s, 20 * s, Mint);
         if (c == 0 || c == 1) { museum = c == 1; netMsg = ""; StartNight(); }
-        else if (c == 2) { SetClipboardText(Net.Link(addr, host.Net.Port, host.Net.Room)); netMsg = "Join link copied. Paste it to your friends, and tell them the password another way."; }
+        else if (c == 2) { SetClipboardText(link); netMsg = pub != null ? "Join link copied (with your internet address). Tell friends the password another way." : "Join link copied (same-network address). Tell friends the password another way."; }
         else if (c == 3 || IsKeyPressed(KeyboardKey.Escape)) LeaveOnline();
         string port(string ip) => host.Net.Port == SecureLink.Port ? ip : $"{ip}:{host.Net.Port}";
     }

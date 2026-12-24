@@ -610,6 +610,24 @@ public static class SelfTest
         catch (Exception e) { Console.WriteLine("ERROR " + e.Message); return 1; }
     }
 
+    /// <summary>A hosting check on this PC's real network: open a room, wait for the router to forward the port, then join it
+    /// through the home address and through the public one (the latter only works if the router loops traffic back).</summary>
+    public static int NetCheck(int port)
+    {
+        using var h = new NetHost("Net Check", "net-check-password", port);
+        Console.WriteLine($"Listening on port {h.Port}. Addresses here: {string.Join(", ", NetHost.LocalAddresses())}");
+        var t0 = DateTime.UtcNow; while (h.Forwarding.StartsWith("Asking") && DateTime.UtcNow - t0 < TimeSpan.FromSeconds(20)) Thread.Sleep(100);
+        Console.WriteLine($"Router: {h.Forwarding}{(h.PublicAddress != null ? $" (public address {h.PublicAddress})" : "")}");
+        bool Try(string where)
+        {
+            try { using var l = SecureLink.Connect(where, h.Port, "net check", "net-check-password", 6000); Console.WriteLine($"Join via {where}:{h.Port}: ok, handshake done"); return true; }
+            catch (Exception e) { Console.WriteLine($"Join via {where}:{h.Port}: failed: {e.Message}"); return false; }
+        }
+        var home = NetHost.LocalAddresses().FirstOrDefault(); bool ok = home != null && Try(home);
+        if (h.PublicAddress != null) Try(h.PublicAddress);
+        return ok && h.PublicAddress != null ? 0 : 1;
+    }
+
     /// <summary>The host's end of the two-process check.</summary>
     static string CrossProcess()
     {

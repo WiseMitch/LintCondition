@@ -179,6 +179,7 @@ public sealed class NetHost : IDisposable
         listener.Start();
         Port = ((IPEndPoint)listener.LocalEndpoint).Port;
         new Thread(AcceptLoop) { IsBackground = true, Name = "net-accept" }.Start();
+        if (loopbackOnly) Forwarding = ""; else new Thread(Forward) { IsBackground = true, Name = "net-upnp" }.Start();
     }
 
     public List<Peer> Peers { get { lock (peers) { peers.RemoveAll(p => p.Link.Closed && p.Id < 0); return peers.ToList(); } } }
@@ -215,24 +216,63 @@ public sealed class NetHost : IDisposable
         stopped = true; try { listener.Stop(); } catch { }
         foreach (var p in Peers) { p.Link.Send(Net.Closed("The host closed the game")); }
         Thread.Sleep(100); foreach (var p in Peers) p.Link.Close();
+        Unforward(); // tidy up a forwarding this game made (one set up by hand stays)
     }
 
-    /// <summary>This computer's addresses on the local network, for friends in the same house. Over the internet, players need
-    /// the router's public address and the port forwarded to this computer.</summary>
+    /// <summary>This computer's addresses, for friends on the same network: the home network first (behind a router, so a
+    /// 192.168.x.x, 10.x.x.x or 172.16-31.x.x address with a gateway), then anything else such as a VPN.</summary>
     public static List<string> LocalAddresses()
     {
-        var list = new List<string>();
+        var list = new List<(string ip, int rank)>();
         try
         {
             foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
             {
                 if (ni.OperationalStatus != OperationalStatus.Up || ni.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) continue;
-                foreach (var a in ni.GetIPProperties().UnicastAddresses)
-                    if (a.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(a.Address)) list.Add(a.Address.ToString());
+                var props = ni.GetIPProperties(); bool gateway = props.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any));
+                foreach (var a in props.UnicastAddresses)
+                    if (a.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(a.Address))
+                        list.Add((a.Address.ToString(), (Home(a.Address) ? 0 : 2) + (gateway ? 0 : 1)));
             }
         }
         catch { }
-        return list.Distinct().ToList();
+        return list.OrderBy(x => x.rank).Select(x => x.ip).Distinct().ToList();
+    }
+    /// <summary>A private home-network address (what routers hand out), as opposed to a VPN's or a public one.</summary>
+    public static bool Home(IPAddress a) { var b = a.GetAddressBytes(); return b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] < 32) || (b[0] == 192 && b[1] == 168); }
+
+    // ---- automatic port forwarding --------------------------------------------------------
+    /// <summary>The address friends on the internet use: the router's public one, once it has agreed to forward the port.</summary>
+    public volatile string? PublicAddress;
+    /// <summary>How the automatic port forwarding went, for the lobby.</summary>
+    public volatile string Forwarding = "Asking your router to forward the port...";
+    bool mapped;
+    /// <summary>Ask the router (UPnP) to forward the port to this computer, so friends can join over the internet without
+    /// anyone changing router settings by hand. Runs in the background; many routers allow it, some have it switched off.</summary>
+    void Forward()
+    {
+        var home = LocalAddresses().FirstOrDefault(ip => IPAddress.TryParse(ip, out var a) && Home(a));
+        if (home == null) { Forwarding = "No home network found, so the port can't be forwarded automatically"; return; }
+        try
+        {
+            var kind = Type.GetTypeFromProgID("HNetCfg.NATUPnP"); if (kind == null) { Forwarding = "Automatic port forwarding isn't available on this PC"; return; }
+            dynamic nat = Activator.CreateInstance(kind)!; dynamic? maps = null;
+            for (int i = 0; i < 4 && maps == null && !stopped; i++) { maps = nat.StaticPortMappingCollection; if (maps == null) Thread.Sleep(1500); }
+            if (stopped) return;
+            if (maps == null) { Forwarding = "Your router didn't answer (UPnP may be off). Forward the port by hand for internet play"; return; }
+            bool existed = false; try { existed = maps.Item(Port, "TCP") != null; } catch { }
+            dynamic m = maps.Add(Port, "TCP", Port, home, true, "Lint Condition");
+            mapped = !existed; string? pub = null; try { pub = (string)m.ExternalIPAddress; } catch { }
+            if (!string.IsNullOrWhiteSpace(pub) && IPAddress.TryParse(pub, out var pa) && !Home(pa) && !(pa.GetAddressBytes()[0] == 100 && (pa.GetAddressBytes()[1] & 0xC0) == 64))
+            { PublicAddress = pub; Forwarding = $"Your router is forwarding port {Port} to this PC"; }
+            else Forwarding = $"Your router forwarded port {Port}, but it has no public address of its own (your provider may share one), so internet play may not work";
+        }
+        catch (Exception e) { Forwarding = $"Your router refused to forward port {Port} ({e.Message.Split('\n')[0].Trim()}). Forward it by hand for internet play"; }
+    }
+    void Unforward()
+    {
+        if (!mapped) return;
+        try { var kind = Type.GetTypeFromProgID("HNetCfg.NATUPnP"); if (kind == null) return; dynamic nat = Activator.CreateInstance(kind)!; dynamic? maps = nat.StaticPortMappingCollection; maps?.Remove(Port, "TCP"); } catch { }
     }
 }
 
