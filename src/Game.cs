@@ -40,6 +40,7 @@ public class Game
     }
     void Save()
     {
+        if (shooting) return; // screenshot runs use made-up progress: never write it over the player's save
         save.Volume = snd.Volume;
         try { Directory.CreateDirectory(Path.GetDirectoryName(savePath)!); File.WriteAllText(savePath, JsonSerializer.Serialize(save)); } catch { /* playing without a save is fine */ }
     }
@@ -618,8 +619,10 @@ public class Game
     }
 
     // ---- developer screenshots -------------------------------------------------------------
+    bool shooting;
     public void Shots(string dir)
     {
+        shooting = true;
         Directory.CreateDirectory(dir); save = new SaveData { Night = 5, Cash = 420 }; save.Up.Levels[0] = 2;
         void Snap(string n) { for (int i = 0; i < 2; i++) { BeginDrawing(); DrawAll(); EndDrawing(); } var im = LoadImageFromScreen(); ExportImage(im, Path.Combine(dir, n + ".png")); UnloadImage(im); }
         TitleCam(); time = 1; Snap("1-title"); Go(Screen.Help); Snap("2-help"); Go(Screen.Shop); Snap("3-shop");
