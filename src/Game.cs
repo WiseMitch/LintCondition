@@ -10,7 +10,10 @@ public class SaveData { public int Night { get; set; } = 1; public int Cash { ge
 
 public class Game
 {
-    enum Screen { Title, Help, Play, Pause, Result, Shop, Online, HostForm, JoinForm, Lobby }
+    enum Screen { Title, Help, Play, Pause, Result, Shop, Online, HostForm, JoinForm, Lobby, Heist }
+    /// <summary>Where "Back" on the heist choice returns to.</summary>
+    Screen heistBack = Screen.Title;
+    void ChooseHeist(Screen from) { heistBack = from; Go(Screen.Heist); menu = museum ? 1 : 0; }
     class Eye { public float Yaw = -MathF.PI / 2, Pitch = .38f, Dist = 6.5f; public Vector3 Look; public string Toast = "", Room = ""; public float ToastT; public Camera3D Cam; }
 
     static readonly Color Ink = new(24, 20, 36, 255), Paper = new(246, 236, 214, 255), Gold = new(255, 200, 92, 255), Mint = new(143, 240, 192, 255), Rose = new(255, 108, 104, 255), Dim = new(178, 170, 196, 255);
@@ -281,12 +284,10 @@ public class Game
                 DrawRectangleGradientH(0, 0, (int)(W * .62f), (int)H, Fade(Ink, .92f), Fade(Ink, 0));
                 Text("LINT", 70 * s, 90 * s, 110 * s, Paper); Text("CONDITION", 70 * s, 185 * s, 70 * s, Gold);
                 Text("A dust bunny's guide to after-hours antiques", 74 * s, 268 * s, 20 * s, Dim);
-                step = 43;
-                int c = Menu(74 * s, 306 * s, $"Solo: night {save.Night}", $"Split-screen co-op: night {save.Night}", "Online co-op: up to 4 players", "Museum heist: solo", "Museum heist: split-screen co-op", "How to play", save.Night > 1 || save.Cash > 0 ? "Start over from night 1" : "", "Quit");
-                step = 48;
-                if (c is 0 or 1 or 3 or 4) { players = c is 1 or 4 ? 2 : 1; museum = c >= 3; StartNight(); }
+                int c = Menu(74 * s, 306 * s, $"Solo: night {save.Night}", $"Split-screen co-op: night {save.Night}", "Online co-op: up to 4 players", "How to play", save.Night > 1 || save.Cash > 0 ? "Start over from night 1" : "", "Quit");
+                if (c is 0 or 1) { players = c == 1 ? 2 : 1; ChooseHeist(Screen.Title); }
                 else if (c == 2) { netMsg = ""; Go(Screen.Online); }
-                else if (c == 5) Go(Screen.Help); else if (c == 6) { save = new SaveData { BestNight = save.BestNight, Lifetime = save.Lifetime, Sens = save.Sens, NetRoom = save.NetRoom, NetAddress = save.NetAddress, NetPort = save.NetPort }; Save(); } else if (c == 7) quit = true;
+                else if (c == 3) Go(Screen.Help); else if (c == 4) { save = new SaveData { BestNight = save.BestNight, Lifetime = save.Lifetime, Sens = save.Sens, NetRoom = save.NetRoom, NetAddress = save.NetAddress, NetPort = save.NetPort }; Save(); } else if (c == 5) quit = true;
                 Text($"Cash ${save.Cash}   Furthest night {save.BestNight}   Lifetime haul ${save.Lifetime}", 74 * s, H - 50 * s, 20 * s, Dim); break;
             case Screen.Help: Help(W, H, s); break;
             case Screen.Pause:
@@ -307,8 +308,9 @@ public class Game
                     if (Menu(W / 2 - 190 * s, 340 * s, "Leave the game") == 0) LeaveOnline(); break;
                 }
                 if (host != null) Text($"Room \"{host.Net.Room}\": {host.Players} of {World.MaxPlayers} players. Whoever's in when you start comes along", W / 2, 300 * s, 20 * s, Dim, .5f);
-                int q = Menu(W / 2 - 190 * s, 340 * s, "Visit the workshop", museum ? "Rob the museum again" : world.Won ? $"On to night {save.Night}" : $"Retry night {save.Night}", host != null ? "Close the room" : "Title screen");
-                if (q == 0) Go(Screen.Shop); else if (q == 1) StartNight(); else if (q == 2) ToTitle(); break;
+                int q = Menu(W / 2 - 190 * s, 340 * s, "Visit the workshop", world.Won || museum ? $"On to night {save.Night}" : $"Retry night {save.Night}", host != null ? "Close the room" : "Title screen");
+                if (q == 0) Go(Screen.Shop); else if (q == 1) ChooseHeist(Screen.Result); else if (q == 2) ToTitle(); break;
+            case Screen.Heist: Heist(W, H, s); break;
             case Screen.Shop: Shop(W, H, s); break;
             case Screen.Online: OnlineMenu(W, H, s); break;
             case Screen.HostForm: HostForm(W, H, s); break;
@@ -357,8 +359,8 @@ public class Game
             "A maid sweeps every room, spots you up high and puts strays back where they belong.",
             "Only she or the guard calls the vacuums: every third empty display spot sends them hunting.",
             "The cat prowls house and garden, pounces, climbs after you, and its meow calls the maid.",
-            "Museum heist (title menu): pricier exhibits, more security, and a guard with a baton.",
-            "Any hit but a vacuum's makes you drop everything. Hit again with nothing and you lose a life." };
+            "Museum heist (pick it after choosing the night): pricier exhibits, more security, and a guard with a baton.",
+            "Any hit but a vacuum's makes you drop everything. Hit again with nothing: a life, and out to the trash can." };
         for (int i = 0; i < t.Length; i++) { DrawCircle((int)(x + 6 * s), (int)(120 * s + i * 24 * s), 4 * s, Mint); Text(t[i], x + 24 * s, 110 * s + i * 24 * s, 20 * s, Paper); }
         string[,] k = { { "", "Player 1", "Player 2", "Gamepad" }, { "Move", "WASD", "Arrow keys", "Left stick" }, { "Look", "Mouse", ", and .", "Right stick" }, { "Jump / climb", "Space", "Right Shift", "A" }, { "Grab / leave", "E or left click", "Enter", "X" }, { "Toss", "Q or right click", "Backspace", "Y or RB" }, { "Sprint", "Left Shift", "Right Ctrl", "LB or RT" }, { "Creep / crouch", "Left Ctrl or C", "/", "B or LT" } };
         for (int r = 0; r < 8; r++) for (int c = 0; c < 4; c++) Text(k[r, c], x + (c == 0 ? 0 : -60 + c * 280) * s, (446 + r * 28) * s, 20 * s, r == 0 ? Gold : c == 0 ? Dim : Paper);
@@ -370,7 +372,7 @@ public class Game
     {
         DrawRectangle(0, 0, (int)W, (int)H, Fade(Ink, .8f)); float x = W / 2 - 440 * s;
         Text("WORKSHOP", x, 60 * s, 50 * s, Gold); Text($"${save.Cash}", x + 880 * s, 66 * s, 40 * s, Mint, 1);
-        var names = new string[6]; for (int i = 0; i < 5; i++) names[i] = Upgrades.Info[i].Name; names[5] = museum ? "Back to the museum" : $"Start night {save.Night}";
+        var names = new string[6]; for (int i = 0; i < 5; i++) names[i] = Upgrades.Info[i].Name; names[5] = $"On to night {save.Night}";
         int c = Menu(x, 160 * s, names);
         for (int i = 0; i < 5; i++)
         {
@@ -382,7 +384,21 @@ public class Game
         {
             int cost = save.Up.Cost(c); if (save.Cash >= cost) { save.Cash -= cost; save.Up.Levels[c]++; Save(); snd.Play(Ev.Deposit); } else snd.Play(Ev.Full);
         }
-        if (c == 5) StartNight(); if (IsKeyPressed(KeyboardKey.Escape)) { if (host != null) Go(Screen.Result); else Go(Screen.Title); }
+        if (c == 5) ChooseHeist(Screen.Shop); else if (IsKeyPressed(KeyboardKey.Escape)) { if (host != null) Go(Screen.Result); else Go(Screen.Title); }
+    }
+
+    /// <summary>After picking the night: which place to rob.</summary>
+    void Heist(float W, float H, float s)
+    {
+        DrawRectangle(0, 0, (int)W, (int)H, Fade(Ink, .8f)); float x = W / 2 - 300 * s;
+        Text($"NIGHT {save.Night}", x, 90 * s, 50 * s, Gold);
+        string who = host != null ? $"Online, {host.Players} of {World.MaxPlayers} players" : players == 2 ? "Split-screen co-op" : "Solo";
+        Text($"{who}. Where to tonight?", x, 155 * s, 20 * s, Dim);
+        int c = Menu(x, 210 * s, "The house", $"The museum (night {MuseumNight} difficulty)", "Back");
+        string hint = menu == 0 ? "A family home: rooms full of antiques, a maid, robot vacuums and the cat." : menu == 1 ? "Exhibit halls with priceless pieces on plinths, and a night guard with a baton." : "";
+        Text(hint, x, 370 * s, 20 * s, Paper);
+        if (c == 0 || c == 1) { museum = c == 1; netMsg = ""; StartNight(); }
+        else if (c == 2 || IsKeyPressed(KeyboardKey.Escape)) { var back = heistBack; Go(back); if (back == Screen.Result) menu = 1; }
     }
 
     // ---- online ----------------------------------------------------------------------------
@@ -463,11 +479,11 @@ public class Game
         if (pub == null && host.Net.Forwarding.Contains("by hand")) Text($"(Forward TCP port {host.Net.Port} to {ips.FirstOrDefault() ?? "this PC"} in your router's settings, then use its public address.)", x, 174 * s, 20 * s, Dim);
         Text($"Same house or network: join at {(ips.Count > 0 ? string.Join(" or ", ips.Take(2).Select(i => port(i))) : "this PC's address")}", x, 202 * s, 20 * s, Paper);
         Text($"Join link: {link}   (send the password separately)", x, 236 * s, 20 * s, Mint);
-        int c = Menu(x, 290 * s, $"Start night {save.Night}", $"Start the museum heist (night {MuseumNight} difficulty)", "Copy the join link", "Close the room");
+        int c = Menu(x, 290 * s, $"Start night {save.Night}", "Copy the join link", "Close the room");
         if (netMsg != "") Text(netMsg, x, 500 * s, 20 * s, Mint);
-        if (c == 0 || c == 1) { museum = c == 1; netMsg = ""; StartNight(); }
-        else if (c == 2) { SetClipboardText(link); netMsg = pub != null ? "Join link copied (with your internet address). Tell friends the password another way." : "Join link copied (same-network address). Tell friends the password another way."; }
-        else if (c == 3 || IsKeyPressed(KeyboardKey.Escape)) LeaveOnline();
+        if (c == 0) { netMsg = ""; ChooseHeist(Screen.Lobby); }
+        else if (c == 1) { SetClipboardText(link); netMsg = pub != null ? "Join link copied (with your internet address). Tell friends the password another way." : "Join link copied (same-network address). Tell friends the password another way."; }
+        else if (c == 2 || IsKeyPressed(KeyboardKey.Escape)) LeaveOnline();
         string port(string ip) => host.Net.Port == SecureLink.Port ? ip : $"{ip}:{host.Net.Port}";
     }
 
@@ -629,7 +645,7 @@ public class Game
         shooting = true;
         Directory.CreateDirectory(dir); save = new SaveData { Night = 5, Cash = 420 }; save.Up.Levels[0] = 2;
         void Snap(string n) { for (int i = 0; i < 2; i++) { BeginDrawing(); DrawAll(); EndDrawing(); } var im = LoadImageFromScreen(); ExportImage(im, Path.Combine(dir, n + ".png")); UnloadImage(im); }
-        TitleCam(); time = 1; Snap("1-title"); Go(Screen.Help); Snap("2-help"); Go(Screen.Shop); Snap("3-shop");
+        TitleCam(); time = 1; Snap("1-title"); Go(Screen.Help); Snap("2-help"); Go(Screen.Shop); Snap("3-shop"); ChooseHeist(Screen.Title); Snap("3a-heist");
         // The online screens: the choice, both forms, and a lobby (hosted on this PC only).
         Go(Screen.Online); Snap("3b-online");
         hostForm[0] = "Attic Heist"; hostForm[1] = "dusty-bunny-42"; hostForm[2] = "27015"; Go(Screen.HostForm); Snap("3c-host");
@@ -677,6 +693,7 @@ public class Game
             eyes[0].Cam = new Camera3D(new(lv.W / 2 + 20, 44, lv.MinZ - 18), new(lv.W / 2, 0, lv.HouseD / 2 - 4), Vector3.UnitY, 55, CameraProjection.Perspective); Snap(n + "b-back-overview");
             eyes[0].Cam = new Camera3D(new(lv.BackX + 6, 3.5f, -11), new(lv.BackX, 2.5f, -1), Vector3.UnitY, 60, CameraProjection.Perspective); Snap(n + "c-back-entry");
             eyes[0].Cam = new Camera3D(new(lv.SideAt + lv.SideOut * 9, 4.5f, lv.SideZ + 6), new(lv.SideAt, 5.5f, lv.SideZ), Vector3.UnitY, 60, CameraProjection.Perspective); Snap(n + "d-side-window");
+            eyes[0].Cam = new Camera3D(lv.Bin + new Vector3(7, 5, 10), lv.Bin + new Vector3(0, 1.5f, 1), Vector3.UnitY, 55, CameraProjection.Perspective); Snap(n + "e-trash-can");
         }
         players = 2; save.Night = 1; StartNight(9); for (int i = 0; i < 30; i++) { world.Update(new PlayerInput[2], 1 / 60f); Follow(0, .05f); Follow(1, .05f); } eyes[1].Yaw = 1; Follow(1, .05f); Snap("8-coop");
         // Museum night: the plaza, an overview, and a look round the galleries.

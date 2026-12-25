@@ -316,6 +316,34 @@ public static class SelfTest
             }
         }
         Console.WriteLine($"Entries: {(shut == 0 ? "ok" : "FAILED")}, {tried - shut}/{tried} ways in usable across {levels} levels");
+        // Trash can: every level has one out front, clear of the ways in; a caught bunny lands beside it, outside, with room
+        // for four, and can walk from there back out to the garden gate.
+        int binBad = 0, binFar = 0; float binMin = 1e9f;
+        for (int i = 0; i < levels; i++)
+        {
+            var bw = new World(900 + i * 41, 1 + i % 9, 4, new Upgrades(), i % 3 == 2); bw.Vacuums.Clear(); bw.Humans.Clear(); bw.Cats.Clear(); bw.Dusters.Clear();
+            var lv = bw.Level; string? why = null;
+            float away = Math.Min(MathF.Abs(lv.Bin.X - lv.DoorX), MathF.Abs(lv.Bin.X - lv.WindowX)); binMin = Math.Min(binMin, away);
+            if (lv.Bin.Z < lv.HouseD + 1 || lv.Inside(lv.BinSpawn)) why = "it's not outside";
+            else if (lv.Entries.Any(e => Vector2.Distance(new(e.Pos.X, e.Pos.Z), new(lv.Bin.X, lv.Bin.Z)) < 5)) why = "it's in front of a way in";
+            var p = bw.Players[3]; bw.Lives = 9; bw.Capture(p, "test");
+            for (int f = 0; f < 200; f++) { bw.Update(new PlayerInput[4], 1 / 60f); bw.Events.Clear(); }
+            if (why == null && (Vector3.Distance(p.Pos, lv.BinSpawn) > 2.5f || lv.Inside(p.Pos) || !p.Active)) why = $"the bunny came back at {p.Pos}, not by the can at {lv.BinSpawn}";
+            if (why == null) foreach (var q in bw.Players) { q.Pos = lv.BinSpawn + new Vector3((q.Id - 1.5f) * .9f, 0, 0); if (lv.Any(Physics.Body(q.Pos + new Vector3(0, .05f, 0), Player.R, Player.H))) why = "no room for four bunnies beside it"; }
+            if (why == null)
+            {
+                p.Pos = lv.BinSpawn; bool home = false;
+                for (int f = 0; f < 3600 && !home; f++)
+                {
+                    var d = lv.Start - p.Pos; var m = Vector2.Normalize(new(d.X, d.Z));
+                    var inp = new PlayerInput[4]; inp[3] = new PlayerInput { Move = m, Jump = f % 60 < 30, JumpPressed = f % 60 == 0 };
+                    bw.Update(inp, 1 / 60f); bw.Events.Clear(); home = new Vector2(d.X, d.Z).Length() < 2;
+                }
+                if (!home) { binFar++; why = $"couldn't walk from the can to the gate (stuck at {p.Pos})"; }
+            }
+            if (why != null) { binBad++; Console.WriteLine($"  level {i}{(lv.Museum ? " (museum)" : "")}: trash can at {lv.Bin}: {why}"); }
+        }
+        Console.WriteLine($"Trash can: {(binBad == 0 ? "ok" : "FAILED")}, {levels - binBad}/{levels} levels have one out front that a caught bunny lands beside (at least {binMin:0.0} from the door and window)");
         // The cat: over one night it gets round (nearly) every room and patch of garden, going in and out of the house; a bunny
         // it spots gets stalked and pounced on (and loses loot); one up high only gets yowled at.
         bool catOk = true; float catCover = 1, catTime = 0; int catCross = 99;
@@ -454,7 +482,7 @@ public static class SelfTest
             foreach (var f in found.Take(4)) Console.WriteLine($"  level {i}{(lv.Museum ? " (museum)" : "")}: z-fight at {f}");
         }
         Console.WriteLine($"Flicker: {(fights == 0 ? "ok" : "FAILED")}, {fights} coplanar overlaps");
-        return bad == 0 && ok && loadOk && crawlOk && onlineOk && sparkOk && lootOk && peopleOk && blocked == 0 && shut == 0 && lipStuck == 0 && catOk && fights == 0 ? 0 : 1;
+        return bad == 0 && ok && loadOk && crawlOk && onlineOk && sparkOk && lootOk && peopleOk && blocked == 0 && shut == 0 && binBad == 0 && lipStuck == 0 && catOk && fights == 0 ? 0 : 1;
     }
 
     /// <summary>Pairs of axis-aligned boxes whose same-facing faces share a plane and overlap, in different colours.</summary>

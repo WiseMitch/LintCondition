@@ -72,6 +72,8 @@ public class Level
     /// <summary>Ways in from the garden, for the HUD.</summary>
     public readonly List<(Vector3 Pos, string Name)> Entries = new();
     public Vector3 Vent, Dock, Start;
+    /// <summary>The trash can out front (centre of its base), and where a caught bunny is tipped out next to it.</summary>
+    public Vector3 Bin, BinSpawn;
     /// <summary>Points from the wall the vent sits against into its room.</summary>
     public Vector3 VentNormal = Vector3.UnitX;
     public Room VentRoom = null!, EntryRoom = null!;
@@ -142,7 +144,7 @@ public class Level
         new("Ceramics Gallery", 0x5E6A7AFF, 0x5E6A7AFF, 0x34384AFF, 0xE0D0B0FF, 0x6A6A72FF, null, new[] { Pi, Cb, Pi }, Centre.Plinths, new[] { Pi }),
     };
 
-    /// <summary>A museum heist (chosen from the title menu) rather than a house.</summary>
+    /// <summary>A museum heist (chosen after picking the night) rather than a house.</summary>
     public readonly bool Museum;
     /// <summary>The way-in hint for the start-of-night message.</summary>
     public string BreakInHint => Museum
@@ -157,6 +159,7 @@ public class Level
         if (Museum) BuildMuseumFront(); else BuildFront();
         BuildGrounds();
         BuildFurniture();
+        PlaceBin();
         foreach (var v in Views) if (!v.Off) v.Draw?.Invoke(); // pictures go up where nothing ended up in front of them
         buckets = new List<Solid>[(int)((MaxX - MinX) / Bk) + 3, (int)((D - MinZ) / Bk) + 3];
         for (int i = 0; i < buckets.GetLength(0); i++) for (int j = 0; j < buckets.GetLength(1); j++) buckets[i, j] = new();
@@ -698,6 +701,36 @@ public class Level
             break;
         }
         Start = new(dx + R(-1, 1), .1f, D - 6);
+    }
+
+    // ---- the trash can: where caught bunnies end up -------------------------------------------
+    /// <summary>Every level gets a dustbin in front of the building, clear of the door, the window and anything else, with
+    /// room in front of it to tip a bunny out. Placed without the random generator, so layouts stay as they were.</summary>
+    void PlaceBin()
+    {
+        const float r = 1.05f, h = 3f;
+        float F = HouseD + 1;
+        bool Clear(Box b) => Solids.All(s => !s.B.Overlaps(b));
+        var spots = new List<(float x, float z)>();
+        foreach (float dz in new[] { 1.6f, 5.5f, 9f })
+            for (float x = 2.5f; x <= W - 2.5f; x += .5f) spots.Add((x, F + dz));
+        float Away(float x) => Math.Min(MathF.Abs(x - DoorX), MathF.Abs(x - WindowX));
+        var pick = spots.Where(p => Away(p.x) > 6.5f && Entries.All(e => Vector2.Distance(new(e.Pos.X, e.Pos.Z), new(p.x, p.z)) > 5))
+            .OrderBy(p => p.z).ThenByDescending(p => Math.Min(Away(p.x), 14))
+            .FirstOrDefault(p => Clear(new Box(new(p.x - r - .4f, .05f, p.z - r - .3f), new(p.x + r + .4f, h + .6f, p.z + r + 3.2f))));
+        if (pick == default) pick = (Start.X + 5, Start.Z - 2); // a garden too cluttered for that: by the gate instead
+        var c = new Vector3(pick.x, 0, pick.z); Bin = c; BinSpawn = c + new Vector3(0, .1f, r + 1.4f);
+        uint body = Museum ? 0x5A6068FFu : 0x7E8A8EFFu, rim = Shade(body, .75f);
+        Block(c - new Vector3(r, 0, r), c + new Vector3(r, h, r), 0, visible: false);
+        Vis(Shape.Cylinder, c + new Vector3(0, h / 2, 0), new(2 * r, h, 2 * r), body, taper: 1.12f);            // galvanised can, wider at the top
+        for (int k = 0; k < 3; k++) Vis(Shape.Torus, c + new Vector3(0, .5f + k * 1f, 0), new(2 * r + .06f + k * .08f, .1f, 2 * r + .06f + k * .08f), rim); // ribs
+        Vis(Shape.Cylinder, c + new Vector3(0, h + .08f, 0), new(2 * r + .45f, .16f, 2 * r + .45f), rim);      // lid
+        Vis(Shape.Sphere, c + new Vector3(0, h + .16f, 0), new(2 * r + .3f, .5f, 2 * r + .3f), body);          // domed top
+        Vis(Shape.Box, c + new Vector3(0, h + .5f, 0), new(.7f, .14f, .18f), rim);                              // handle
+        Block(c + new Vector3(-r - .25f, h, -r - .25f), c + new Vector3(r + .25f, h + .3f, r + .25f), 0, visible: false); // the lid sticks out a little: stand on it
+        // A little spill of fluff and paper by the can, so it reads as where the dust goes.
+        Vis(Shape.Sphere, c + new Vector3(r + .5f, .12f, .6f), new(.5f, .25f, .4f), 0xBDB6C8FF);
+        Vis(Shape.Box, c + new Vector3(-r - .4f, .04f, .9f), new(.6f, .04f, .45f), 0xE8E2D2FF, rot: new(0, .5f, 0));
     }
 
     // ---- front of the museum and its plaza --------------------------------------------------

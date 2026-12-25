@@ -111,7 +111,9 @@ public class Player
             if (Captured <= 0)
             {
                 if (w.Lives <= 0) { Out = true; return; }
-                Pos = w.Level.Vent + new Vector3(Id * .8f - .4f, .1f, 0); Vel = default; w.Emit(Ev.Respawn, Pos, "", Id);
+                // Emptied out with the rest of the dust: back in the trash can outside, and you'll have to break in again.
+                Pos = w.Level.BinSpawn + new Vector3((Id - (w.Players.Count - 1) / 2f) * .9f, 0, 0); Vel = default; Grounded = false; Climbing = false; Riding = null;
+                w.Emit(Ev.Respawn, Pos, $"Tipped out in the trash can. {w.Lives} {(w.Lives == 1 ? "life" : "lives")} left", Id);
             }
             return;
         }
