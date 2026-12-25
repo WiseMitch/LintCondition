@@ -75,9 +75,10 @@ void main(){
             new(Shape.Cylinder, new(0, .42f, 0), new(2.36f, .5f, 2.36f), 0xE9DFC9FF, taper: .96f),
             new(Shape.Cylinder, new(0, .24f, 0), new(2.44f, .22f, 2.44f), 0x39404AFF),
             new(Shape.Cylinder, new(0, .72f, 0), new(1.9f, .14f, 1.9f), 0xE07A4FFF, taper: .92f),
-            new(Shape.Cylinder, new(0, .84f, -.1f), new(.8f, .16f, .8f), 0x39404AFF), new(Shape.Cylinder, new(0, .92f, -.1f), new(.55f, .1f, .55f), 0xFF5548FF, true),
+            new(Shape.Cylinder, new(0, .84f, -.1f), new(1f, .16f, 1f), 0x39404AFF), new(Shape.Cylinder, new(0, .92f, -.1f), new(.8f, .12f, .8f), 0xFF5548FF, true), // the big red reboot button
             new(Shape.Box, new(0, .47f, 1.02f), new(1.35f, .34f, .3f), 0x1C2128FF), new(Shape.Box, new(0, .2f, 1.02f), new(1.6f, .16f, .36f), 0x15181DFF),
-            new(Shape.Cylinder, new(-.85f, 1.05f, -.5f), new(.06f, .6f, .06f), 0x39404AFF), new(Shape.Sphere, new(-.85f, 1.38f, -.5f), new(.16f, .16f, .16f), 0xFFB04AFF, true),
+            // status light set into the shell (no aerial: it has to fit under the sofas)
+            new(Shape.Sphere, new(-.75f, .8f, -.45f), new(.2f, .16f, .2f), 0xFFB04AFF, true),
         }).Build();
         brush = new MeshBuilder().Add(Enumerable.Range(0, 6).Select(i => new Prim(Shape.Box, default, new(1f, .05f, .06f), 0xF3C95FFF, rot: new(0, i * 30, 0)))).Build();
         duster = new MeshBuilder().Fluff(.55f, 220, 0xD9728EFF, 0xFFC4B0FF, 3).Add(new Prim[]
@@ -337,7 +338,7 @@ void main(){
         foreach (var v in w.Vacuums)
         {
             float wob = v.Stun > 0 ? MathF.Sin(time * 30) * .05f * MathF.Min(1, v.Stun) : v.State == Vacuum.Mode.Chase ? MathF.Sin(time * 50) * .015f : 0;
-            var m = Rz(wob) * Ry(v.Yaw) * T(v.Pos); Draw(vac, m);
+            var m = S(1, Vacuum.Top / Vacuum.ModelTop, 1) * Rz(wob) * Ry(v.Yaw) * T(v.Pos); Draw(vac, m); // a low-profile robot
             var c = v.Stun > 0 ? new Color(60, 90, 130, 255) : Mood(v);
             for (int i = -1; i <= 1; i += 2)
             {

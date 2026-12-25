@@ -350,10 +350,10 @@ public class Game
             "Break in from the garden: letterbox, open window, or go round for the side window and cat flap.",
             "Stick loot to your fluff. At 75% load you're slow, tire and lose static fast; 9+ can't climb.",
             "Meet the quota, then hold grab on the vent to leave. Stay longer for more cash.",
-            "Creep to crawl under chairs, sofas and benches: there, nothing can reach you, not even the cat.",
+            "Creep to crawl under chairs, sofas and benches. Only the vacuum fits under sofas and benches too.",
             "Hold jump on walls to climb on static. It won't refill: sprint on the floor to charge it (rugs best).",
             "The robot vacuum sees what its light touches and hears footsteps, thuds and piano keys.",
-            "It can't climb or touch you on the vent. Drop onto its back from high up to reboot it.",
+            "It can't climb or touch you on the vent. Jump onto the red button on its back to reboot it.",
             "Toss loot to make a distracting noise. Fragile pieces lose half their value if they land hard.",
             "From night 3 a flying feather duster guards the high shelves. Creep or drop to shake it off.",
             "A maid sweeps every room, spots you up high and puts strays back where they belong.",
@@ -685,6 +685,16 @@ public class Game
             var tbl = world.Level.Solids.Where(s => MathF.Abs(s.B.Max.Y - Level.TableH) < .01f).OrderBy(s => Vector3.Distance((s.B.Min + s.B.Max) / 2, ch)).FirstOrDefault();
             var mid = tbl != null ? ((tbl.B.Min + tbl.B.Max) / 2 + ch) / 2 : ch; mid.Y = 2.5f;
             eyes[0].Cam = new Camera3D(mid + new Vector3(9, 6, 9), mid, Vector3.UnitY, 50, CameraProjection.Perspective); Snap("7e-table-chairs");
+        }
+        // The vacuum half under a sofa or armchair.
+        var sofa = world.Level.Solids.FirstOrDefault(s => MathF.Abs(s.B.Min.Y - Level.Gap) < .01f && s.B.Max.Y > 2 && s.B.Max.Z < world.Level.HouseD && world.Level.Free((int)((s.B.Min.X + s.B.Max.X) / 2), (int)((s.B.Min.Z + s.B.Max.Z) / 2)));
+        if (sofa != null)
+        {
+            var sm = (sofa.B.Min + sofa.B.Max) / 2; sm.Y = 0; var sz = sofa.B.Max - sofa.B.Min; var out1 = sz.X < sz.Z ? Vector3.UnitX : Vector3.UnitZ;
+            if (!world.Level.Free((int)(sm + out1 * 3).X, (int)(sm + out1 * 3).Z)) out1 = -out1;
+            v.Pos = sm + out1 * .9f; v.Yaw = MathF.Atan2(-out1.X, -out1.Z); v.State = Vacuum.Mode.Patrol;
+            var eye = sm + out1 * 8 + Vector3.Cross(out1, Vector3.UnitY) * 4 + new Vector3(0, 2.2f, 0);
+            eyes[0].Cam = new Camera3D(eye, sm + new Vector3(0, .6f, 0), Vector3.UnitY, 50, CameraProjection.Perspective); Snap("7f-vacuum-under-sofa");
         }
         // Round the side and back: an overview from behind, then the back way in and the side window close up.
         void Grounds(string n)

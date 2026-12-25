@@ -177,6 +177,80 @@ public static class SelfTest
         }
         bool crawlOk = crawlTries >= 10 && kinds >= 2 && crawlIn == crawlTries && standOut == crawlTries && stayDown == crawlTries && standUp == crawlTries;
         Console.WriteLine($"Crawl: {(crawlOk ? "ok" : "FAILED")}, {crawlTries} chairs, sofas and benches: crawled under {crawlIn}, kept out standing {standOut}, stayed down under {stayDown}, stood up outside {standUp}");
+        // The vacuum is low enough to drive under sofas, armchairs and benches (not chairs: too narrow between the legs),
+        // and a bunny hiding under one gets hoovered up.
+        int vacSeats = 0, vacUnder = 0, vacChairs = 0, vacChairsIn = 0, vacTries = 0, vacCaught = 0;
+        for (int i = 0; i < 6; i++)
+        {
+            var vw = new World(5100 + i, 3, 1, new Upgrades(), i % 2 == 1); var vl = vw.Level; var vp = vw.Players[0];
+            vw.Dusters.Clear(); vw.Humans.Clear(); vw.Cats.Clear(); var vac = vw.Vacuums[0]; vw.Vacuums.Clear(); vw.Vacuums.Add(vac);
+            var under = vl.Solids.Where(s => MathF.Abs(s.B.Min.Y - Level.Gap) < .01f && s.B.Max.Y > Level.Gap + .5f && s.B.Max.X - s.B.Min.X > 1.5f && s.B.Max.Z - s.B.Min.Z > 1.5f && s.B.Max.Z < vl.HouseD).ToList();
+            var tested = 0;
+            foreach (var s in under)
+            {
+                var mid = (s.B.Min + s.B.Max) / 2; mid.Y = 0; var sz = s.B.Max - s.B.Min;
+                bool chair = MathF.Abs(sz.X - Level.ChairW) < .01f && MathF.Abs(sz.Z - Level.ChairW) < .01f;
+                bool free = vl.Free((int)mid.X, (int)mid.Z) && vl.Path(vl.Dock, mid).Count > 0;
+                if (chair) { vacChairs++; if (free) vacChairsIn++; continue; }
+                vacSeats++; if (free) vacUnder++;
+                if (!free || tested >= 3) continue;
+                tested++; vacTries++;
+                vp.Pos = mid + new Vector3(0, .02f, 0); vp.Vel = default; vp.Creeping = true; vp.Captured = 0; vp.Out = false; vw.Lives = 9;
+                vac.Pos = vl.NearestFree(mid + new Vector3(7, 0, 0)); vac.Stun = 0; vac.State = Vacuum.Mode.Patrol; vac.Alert = 0; vac.Hear(vw, mid);
+                bool caught = false;
+                for (int f = 0; f < 60 * 25 && !caught; f++)
+                {
+                    vw.Update(new[] { new PlayerInput { Creep = true } }, 1 / 60f);
+                    caught = vw.Events.Any(e => e.Kind == Ev.Captured); vw.Events.Clear();
+                    if (vac.State == Vacuum.Mode.Patrol && f % 120 == 0) vac.Hear(vw, mid); // keep it coming if it gives up
+                }
+                if (caught) vacCaught++; else Console.WriteLine($"  level {i}: the vacuum never got the bunny under the {(sz.Y > 2 ? "sofa or armchair" : "bench")} at {mid} (vacuum ended at {vac.Pos})");
+                vp.Captured = 0; vp.Out = false;
+            }
+        }
+        // Lower down, it still spots a bunny out in the open in front of it.
+        int seenTries = 0, seenOk = 0;
+        for (int i = 0; i < 6; i++)
+        {
+            var sw = new World(5200 + i, 3, 1, new Upgrades(), i % 2 == 1); sw.Dusters.Clear(); sw.Humans.Clear(); sw.Cats.Clear();
+            var v = sw.Vacuums[0]; sw.Vacuums.Clear(); sw.Vacuums.Add(v); var sp = sw.Players[0]; var sl = sw.Level;
+            foreach (var room in sl.Rooms.Take(4))
+            {
+                var a = sl.NearestFree(room.Centre); var dir = Vector3.UnitX; var b = a + dir * 6;
+                if (sl.Any(Physics.Body(b + new Vector3(0, .02f, 0), Player.R, Player.H)) || !sl.Sees(a + new Vector3(0, .42f, 0), b + new Vector3(0, .5f, 0))) continue;
+                seenTries++; v.Pos = a; v.Yaw = MathF.PI / 2; v.State = Vacuum.Mode.Search; v.Timer = 99; v.Alert = 0; sp.Pos = b + new Vector3(0, .02f, 0); sp.Vel = default;
+                bool spot = false;
+                for (int f = 0; f < 180 && !spot; f++) { v.Yaw = MathF.PI / 2; sw.Update(new PlayerInput[1], 1 / 60f); spot = v.State == Vacuum.Mode.Chase || v.Alert > .5f; sw.Events.Clear(); }
+                if (spot) seenOk++;
+            }
+        }
+        Console.WriteLine($"  vacuum eyesight: spotted {seenOk}/{seenTries} bunnies standing 6 ahead in the open");
+        // The reboot button: a hop onto the red button stuns it; a short drop onto the rim doesn't; a long drop anywhere does.
+        int btnHop = 0, btnRim = 0, btnHigh = 0, btnTries = 0;
+        for (int i = 0; i < 6; i++)
+        {
+            var bw = new World(5300 + i, 3, 1, new Upgrades()); bw.Dusters.Clear(); bw.Humans.Clear(); bw.Cats.Clear();
+            var v = bw.Vacuums[0]; bw.Vacuums.Clear(); bw.Vacuums.Add(v); var bp = bw.Players[0]; var bl = bw.Level;
+            var at = bl.NearestFree(bl.Rooms[i % bl.Rooms.Count].Centre); btnTries++;
+            bool Stomped(Vector3 from, Vector2 move, bool hop)
+            {
+                v.Pos = at; v.Yaw = 0; v.Stun = 0; v.State = Vacuum.Mode.Search; v.Timer = 99; bp.Pos = from; bp.Vel = default; bp.Riding = null; bp.Captured = 0; bp.Shaken = 0; bw.Lives = 9;
+                for (int f = 0; f < 120; f++)
+                {
+                    var inp = new PlayerInput { Move = f < 40 ? move : default, Jump = hop && f < 20, JumpPressed = hop && f == 1 };
+                    bw.Update(new[] { inp }, 1 / 60f);
+                    bool s = bw.Events.Any(e => e.Kind == Ev.Stomp); bw.Events.Clear(); if (s) return true;
+                }
+                return false;
+            }
+            if (Stomped(at + new Vector3(0, Vacuum.Top + 1, -.1f), default, false)) btnHop++;                       // a hop's worth of fall, onto the button
+            if (!Stomped(at + new Vector3(.95f, Vacuum.Top + 1, 0), default, false)) btnRim++;            // same, onto the edge: no
+            if (Stomped(at + new Vector3(.95f, Vacuum.Top + 4, 0), default, false)) btnHigh++;            // from high up, anywhere: yes
+        }
+        Console.WriteLine($"  reboot button: a hop onto it stunned {btnHop}/{btnTries}, onto the rim {btnTries - btnRim}/{btnTries}, a high drop onto the rim {btnHigh}/{btnTries}");
+        bool btnOk = btnHop == btnTries && btnRim == btnTries && btnHigh == btnTries;
+        bool vacOk = vacTries >= 6 && vacCaught == vacTries && vacUnder >= vacSeats * .8f && vacChairsIn == 0 && btnOk && seenOk >= seenTries * .9f && seenTries >= 6;
+        Console.WriteLine($"Vacuum under: {(vacOk ? "ok" : "FAILED")}, drives under {vacUnder}/{vacSeats} sofas, armchairs and benches, {vacChairsIn}/{vacChairs} chairs; caught {vacCaught}/{vacTries} bunnies hiding under them");
         bool onlineOk = Online();
         // People: the maid or guard can walk to every room, spots a bunny in plain view, and the swing lands.
         int stranded = 0;
@@ -482,7 +556,7 @@ public static class SelfTest
             foreach (var f in found.Take(4)) Console.WriteLine($"  level {i}{(lv.Museum ? " (museum)" : "")}: z-fight at {f}");
         }
         Console.WriteLine($"Flicker: {(fights == 0 ? "ok" : "FAILED")}, {fights} coplanar overlaps");
-        return bad == 0 && ok && loadOk && crawlOk && onlineOk && sparkOk && lootOk && peopleOk && blocked == 0 && shut == 0 && binBad == 0 && lipStuck == 0 && catOk && fights == 0 ? 0 : 1;
+        return bad == 0 && ok && loadOk && crawlOk && vacOk && onlineOk && sparkOk && lootOk && peopleOk && blocked == 0 && shut == 0 && binBad == 0 && lipStuck == 0 && catOk && fights == 0 ? 0 : 1;
     }
 
     /// <summary>Pairs of axis-aligned boxes whose same-facing faces share a plane and overlap, in different colours.</summary>

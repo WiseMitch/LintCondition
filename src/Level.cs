@@ -172,7 +172,7 @@ public class Level
         for (int x = 0; x < Gw; x++) for (int z = 0; z < Gd; z++)
         {
             var p = new Vector3(x + .5f, 0, z + .5f);
-            var b = new Box(p + new Vector3(-NavRadius, .12f, -NavRadius), p + new Vector3(NavRadius, 1f, NavRadius));
+            var b = new Box(p + new Vector3(-NavRadius, .12f, -NavRadius), p + new Vector3(NavRadius, Vacuum.Top + .04f, NavRadius)); // it slips under anything standing higher than its lid
             // The vacuum stays indoors.
             Blocked[x, z] = p.Z > HouseD || Any(b) || Vector2.Distance(new(p.X, p.Z), new(Vent.X, Vent.Z)) < 2.9f;
         }

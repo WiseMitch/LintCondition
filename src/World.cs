@@ -171,7 +171,8 @@ public class Player
         }
         if (Vel.Y < -24) Vel.Y = -24;
 
-        if (Riding != null) { Pos += Riding.Delta; }
+        // Carried along by the vacuum you're riding, unless it drives under something: then you're scraped off its back.
+        if (Riding != null && !w.Level.Any(Physics.Body(Pos + Riding.Delta + new Vector3(0, .02f, 0), R, hgt))) Pos += Riding.Delta;
         float fall = Vel.Y; bool air = !Grounded; var before = Pos;
         var floor = Physics.Move(w.Level, ref Pos, ref Vel, R, hgt, dt, Grounded, out _);
         Grounded = floor != null; Riding = null;
@@ -182,7 +183,9 @@ public class Player
             if (d.Length() < Vacuum.Radius + .15f && before.Y >= Vacuum.Top - .15f && Pos.Y <= Vacuum.Top + .02f && Vel.Y <= 0)
             {
                 Pos.Y = Vacuum.Top; Vel.Y = 0; Grounded = true; Riding = vac;
-                if (fall < -8.5f && vac.Stun <= 0) { vac.Stun = 6; vac.Alert = 0; Vel.Y = 7; Grounded = false; Riding = null; w.Emit(Ev.Stomp, vac.Pos, "Vacuum rebooting", Id); }
+                // Land on the red button on its back (a hop will do) or drop on it anywhere from high up, and it reboots.
+                bool button = fall < -2f && Vector2.Distance(new(Pos.X, Pos.Z), new(vac.Button.X, vac.Button.Z)) < Vacuum.ButtonR + R * .6f;
+                if ((button || fall < -8.5f) && vac.Stun <= 0) { vac.Stun = 6; vac.Alert = 0; Vel.Y = 7; Grounded = false; Riding = null; w.Emit(Ev.Stomp, vac.Pos, "Vacuum rebooting", Id); }
             }
         }
         if (Grounded)
@@ -237,12 +240,17 @@ public class Player
 
 public class Vacuum
 {
-    public const float Radius = 1.2f, Top = .95f;
+    /// <summary>Low enough (Top) to drive under sofas, armchairs, benches and tables, which stand Level.Gap off the floor.
+    /// Chairs are too narrow between the legs for it.</summary>
+    public const float Radius = 1.2f, Top = .58f, ModelTop = .95f;
     public enum Mode { Patrol, Investigate, Chase, Search }
     public Mode State; public Vector3 Pos, Delta; public float Yaw, Stun, Alert, Timer, Spin; public bool Sucking;
     List<Vector3> path = new(); int at; float repath; Player? prey; Vector3 lastSeen;
     public Vector3 Fwd => new(MathF.Sin(Yaw), 0, MathF.Cos(Yaw));
-    public Vector3 Eye => Pos + new Vector3(0, .7f, 0) + Fwd * .9f;
+    public Vector3 Eye => Pos + new Vector3(0, .42f, 0) + Fwd * .9f;
+    /// <summary>The big red button on top: land on it and the vacuum reboots.</summary>
+    public Vector3 Button => Pos - Fwd * .1f + new Vector3(0, Top, 0);
+    public const float ButtonR = .4f;
     public const float Range = 14, CosHalf = .80f;
 
     public void Hear(World w, Vector3 p)
@@ -313,10 +321,10 @@ public class Vacuum
         }
         Spin += dt * 9;
 
-        foreach (var p in w.Players) if (p.Active && !w.InVent(p) && p.Riding != this && p.Pos.Y < .8f)
+        foreach (var p in w.Players) if (p.Active && !w.InVent(p) && p.Riding != this && p.Pos.Y < Top - .25f) // down at floor level, not coming in to land on its back
         {
             var d = new Vector3(Pos.X - p.Pos.X, 0, Pos.Z - p.Pos.Z); float dist = d.Length();
-            if (p.Tucked) continue; // too low to get its brushes in
+            // Hiding under furniture doesn't help here: the vacuum fits under sofas, armchairs and benches too.
             if (dist < Radius + Player.R + .1f) { w.Capture(p, this); continue; }
             if (State == Mode.Chase && dist < 4.6f && Vector3.Dot(-d / dist, Fwd) > .6f && w.Level.Sees(Eye, p.Centre))
             { Sucking = true; p.Vel += d / dist * (5.2f - dist) * 7 * dt; }
