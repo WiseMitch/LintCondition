@@ -367,15 +367,15 @@ public static class Net
     static void LootState(BinaryWriter w, World x, Loot l)
     {
         V3(w, l.Pos); V3(w, l.Vel); w.Write(l.Spin); w.Write((byte)((l.Resting ? 1 : 0) | (l.Chipped ? 2 : 0) | (l.Gone ? 4 : 0)));
-        w.Write((sbyte)Ix(x.Players, l.Holder)); w.Write((sbyte)Ix(x.Humans, l.Carrier));
+        w.Write((sbyte)Ix(x.Players, l.Holder)); w.Write((sbyte)Ix(x.Humans, l.Carrier)); w.Write((sbyte)Ix(x.Vacuums, l.Swallowed));
     }
     static void ReadLoot(BinaryReader r, World x, Loot l)
     {
         l.Pos = RV3(r); l.Vel = RV3(r); l.Spin = r.ReadSingle(); int b = r.ReadByte(); l.Resting = (b & 1) != 0; l.Chipped = (b & 2) != 0; l.Gone = (b & 4) != 0;
-        l.Holder = At(x.Players, r.ReadSByte()); l.Carrier = At(x.Humans, r.ReadSByte());
+        l.Holder = At(x.Players, r.ReadSByte()); l.Carrier = At(x.Humans, r.ReadSByte()); l.Swallowed = At(x.Vacuums, r.ReadSByte());
     }
-    static void VacuumState(BinaryWriter w, World x, Vacuum v) { w.Write((byte)v.State); V3(w, v.Pos); V3(w, v.Delta); w.Write(v.Yaw); w.Write(v.Stun); w.Write(v.Alert); w.Write(v.Spin); w.Write(v.Sucking); }
-    static void ReadVacuum(BinaryReader r, World x, Vacuum v) { v.State = (Vacuum.Mode)r.ReadByte(); v.Pos = RV3(r); v.Delta = RV3(r); v.Yaw = r.ReadSingle(); v.Stun = r.ReadSingle(); v.Alert = r.ReadSingle(); v.Spin = r.ReadSingle(); v.Sucking = r.ReadBoolean(); }
+    static void VacuumState(BinaryWriter w, World x, Vacuum v) { w.Write((byte)v.State); V3(w, v.Pos); V3(w, v.Delta); w.Write(v.Yaw); w.Write(v.Stun); w.Write(v.Alert); w.Write(v.Spin); w.Write(v.Sucking); w.Write((short)Ix(x.Loots, v.Jammed)); }
+    static void ReadVacuum(BinaryReader r, World x, Vacuum v) { v.State = (Vacuum.Mode)r.ReadByte(); v.Pos = RV3(r); v.Delta = RV3(r); v.Yaw = r.ReadSingle(); v.Stun = r.ReadSingle(); v.Alert = r.ReadSingle(); v.Spin = r.ReadSingle(); v.Sucking = r.ReadBoolean(); v.Jammed = At(x.Loots, r.ReadInt16()); }
     static void DusterState(BinaryWriter w, World x, Duster d) { V3(w, d.Pos); w.Write(d.Yaw); w.Write(d.Alert); w.Write(d.Swoop); }
     static void ReadDuster(BinaryReader r, World x, Duster d) { d.Pos = RV3(r); d.Yaw = r.ReadSingle(); d.Alert = r.ReadSingle(); d.Swoop = r.ReadSingle(); }
     static void HumanState(BinaryWriter w, World x, Human h)

@@ -203,6 +203,8 @@ public class Game
                 case Ev.Grab: gfx.Burst(e.Pos + Vector3.UnitY, 6, Gold, 1.6f); break;
                 case Ev.Deposit: gfx.Burst(e.Pos + Vector3.UnitY * .4f, 12, Mint, 2.6f); break;
                 case Ev.Captured: gfx.Burst(e.Pos + Vector3.UnitY * .5f, 40, lint, 5); shake = 1; break;
+                case Ev.Jam: gfx.Burst(e.Pos + Vector3.UnitY * .7f, 24, lint, 3); break; // a puff of dust as it chokes
+                case Ev.Fixed: gfx.Burst(e.Pos + Vector3.UnitY * .7f, 10, lint, 2); break;
                 case Ev.Stomp: gfx.Burst(e.Pos + Vector3.UnitY, 18, new Color(120, 190, 255, 255), 3); shake = .5f; break;
                 case Ev.Peck: gfx.Burst(e.Pos, 20, new Color(255, 160, 170, 255), 3); shake = .5f; break;
                 case Ev.Swat: gfx.Burst(e.Pos + Vector3.UnitY * .3f, 14, lint, 2.5f); break;
@@ -354,7 +356,7 @@ public class Game
             "Hold jump on walls to climb on static. It won't refill: sprint on the floor to charge it (rugs best).",
             "The robot vacuum sees what its light touches and hears footsteps, thuds and piano keys.",
             "It can't climb or touch you on the vent. Jump onto the red button on its back to reboot it.",
-            "Toss loot to make a distracting noise. Fragile pieces lose half their value if they land hard.",
+            "Toss loot to distract. A vacuum that hoovers up loot jams until the maid or guard fixes it.",
             "From night 3 a flying feather duster guards the high shelves. Creep or drop to shake it off.",
             "A maid sweeps every room, spots you up high and puts strays back where they belong.",
             "Only she or the guard calls the vacuums: every third empty display spot sends them hunting.",
@@ -695,6 +697,17 @@ public class Game
             v.Pos = sm + out1 * .9f; v.Yaw = MathF.Atan2(-out1.X, -out1.Z); v.State = Vacuum.Mode.Patrol;
             var eye = sm + out1 * 8 + Vector3.Cross(out1, Vector3.UnitY) * 4 + new Vector3(0, 2.2f, 0);
             eyes[0].Cam = new Camera3D(eye, sm + new Vector3(0, .6f, 0), Vector3.UnitY, 50, CameraProjection.Perspective); Snap("7f-vacuum-under-sofa");
+        }
+        // A vacuum choked on loot, then the maid kneeling to fix it.
+        {
+            var lv = world.Level; var hm = world.Humans.FirstOrDefault(); var room = lv.Rooms.OrderBy(r => Vector3.Distance(r.Centre, hm?.Pos ?? lv.Start)).Skip(1).First();
+            v.Pos = lv.NearestFree(room.Centre); v.Stun = 0; v.State = Vacuum.Mode.Patrol; v.Yaw = .7f; p.Pos = lv.Start;
+            var piece = world.Loots.Where(l => l.Loose && l.Home.Y > 1).OrderBy(l => Vector3.Distance(l.Home, v.Pos)).First(); piece.Pos = v.Pos + new Vector3(0, 0, 1); piece.Resting = true;
+            world.Update(new PlayerInput[1], 1 / 60f); world.Events.Clear();
+            eyes[0].Cam = new Camera3D(v.Pos + new Vector3(4, 3, 5), v.Pos + new Vector3(0, .4f, 0), Vector3.UnitY, 50, CameraProjection.Perspective); Snap("7g-vacuum-jammed");
+            for (int i = 0; i < 60 * 60 && hm != null && hm.State != Human.Mode.Mend; i++) { world.Update(new PlayerInput[1], 1 / 60f); world.Events.Clear(); }
+            for (int i = 0; i < 40; i++) { world.Update(new PlayerInput[1], 1 / 60f); world.Events.Clear(); }
+            if (hm != null) { var mid = (hm.Pos + v.Pos) / 2; eyes[0].Cam = new Camera3D(mid + new Vector3(9, 8, 11), mid + new Vector3(0, 2, 0), Vector3.UnitY, 50, CameraProjection.Perspective); Snap("7h-maid-fixing"); }
         }
         // Round the side and back: an overview from behind, then the back way in and the side window close up.
         void Grounds(string n)

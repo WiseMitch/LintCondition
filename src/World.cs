@@ -10,15 +10,19 @@ public class Loot
     public LootDef Def = null!; public Vector3 Pos, Vel; public bool Resting = true, Chipped, Gone; public Player? Holder; public float Spin;
     /// <summary>Where it was displayed when the night began. The maid or guard puts strays back here.</summary>
     public Vector3 Home; public Human? Carrier;
+    /// <summary>Sucked up by a vacuum, which has jammed on it. It comes back out when the maid or guard fixes the vacuum.</summary>
+    public Vacuum? Swallowed;
+    /// <summary>Out in the open where a bunny could pick it up: not stashed, held, carried or inside a vacuum.</summary>
+    public bool Loose => !Gone && Holder == null && Carrier == null && Swallowed == null;
     /// <summary>Lying somewhere it doesn't belong, loose: tossed, dropped, or shaken off a bunny.</summary>
-    public bool Astray => !Gone && Holder == null && Carrier == null && Resting && Vector3.DistanceSquared(Pos, Home) > 1.5f;
+    public bool Astray => Loose && Resting && Vector3.DistanceSquared(Pos, Home) > 1.5f;
     /// <summary>Not in its display spot, for whatever reason: stashed, stuck to a bunny, carried, flying or lying elsewhere.</summary>
     public bool Missing => Gone || Holder != null || Vector3.DistanceSquared(Pos, Home) > 1.5f;
     public int Value(LootDef? wanted) => (Chipped ? Def.Value / 2 : Def.Value) * (Def == wanted ? 2 : 1);
 }
 
 /// <summary>Things that happened this tick, for sound and on-screen feedback.</summary>
-public enum Ev { Step, Jump, Land, Grab, Toss, Clunk, Chip, Deposit, Spotted, Lost, Captured, Respawn, Stomp, Piano, Peck, Minute, Full, QuotaMet, BreakIn, VentFound, Footfall, Swat, Tidy, Missing, Alarm, Meow, Pounce, Charged }
+public enum Ev { Step, Jump, Land, Grab, Toss, Clunk, Chip, Deposit, Spotted, Lost, Captured, Respawn, Stomp, Piano, Peck, Minute, Full, QuotaMet, BreakIn, VentFound, Footfall, Swat, Tidy, Missing, Alarm, Meow, Pounce, Charged, Jam, Fixed }
 public record struct Event(Ev Kind, Vector3 Pos, string Text = "", int Player = -1);
 
 public class Upgrades
@@ -217,7 +221,7 @@ public class Player
         // In first person, prefer what you're looking at: loot behind you only counts when it's right underfoot.
         Target = null; float best = 1e9f;
         var look = inp.Aim.LengthSquared() > .01f ? Vector3.Normalize(inp.Aim) : Vector3.Zero; var eye = Pos + new Vector3(0, .62f, 0);
-        foreach (var l in w.Loots) if (!l.Gone && l.Holder == null && l.Carrier == null)
+        foreach (var l in w.Loots) if (l.Loose)
         {
             var at = l.Pos + new Vector3(0, .3f, 0); float d = Vector3.Distance(at, Centre); if (d > 2.1f) continue;
             float dot = look == Vector3.Zero ? 0 : Vector3.Dot(Vector3.Normalize(at - eye), look);
@@ -255,15 +259,48 @@ public class Vacuum
 
     public void Hear(World w, Vector3 p)
     {
-        if (Stun > 0 || State == Mode.Chase) return;
+        if (Stun > 0 || Jammed != null || State == Mode.Chase) return;
         if (State == Mode.Patrol) w.Emit(Ev.Lost, Pos, "?");
         State = Mode.Investigate; Timer = 9; Go(w, p);
     }
     void Go(World w, Vector3 p) { path = w.Level.Path(Pos, p); at = path.Count > 1 ? 1 : 0; }
 
+    /// <summary>The loot it's choked on: it sits dead until the maid or guard comes and fixes it.</summary>
+    public Loot? Jammed;
+    float jamT;
+    /// <summary>A moment after it's spat something out or caught a bunny (whose loot goes everywhere) when it won't hoover loot.</summary>
+    public float NoSuck;
+    /// <summary>If nobody comes (there's no one on duty, or they can't get to it), it clears itself after this long.</summary>
+    public const float SelfClear = 90, SelfClearAlone = 20;
+
+    /// <summary>Hoovering up loot lying about jams it: it swallows the piece and stalls, and calls for help.</summary>
+    void Jam(World w, Loot l)
+    {
+        Jammed = l; jamT = 0; l.Swallowed = this; l.Pos = Pos + new Vector3(0, .2f, 0); l.Vel = default; l.Resting = true;
+        State = Mode.Patrol; Alert = 0; path.Clear(); Sucking = false; prey = null;
+        var who = w.Humans.FirstOrDefault();
+        w.Emit(Ev.Jam, Pos, who != null ? $"A vacuum choked on the {l.Def.Name}! The {who.Name} is coming to fix it" : $"A vacuum choked on the {l.Def.Name}!");
+        foreach (var h in w.Humans) h.Fix(w, this);
+    }
+    /// <summary>Unjammed: the piece pops out of the top and lands nearby (for whoever's quickest), and it reboots.</summary>
+    public void Unjam(World w, Human? by)
+    {
+        var l = Jammed; if (l == null) return;
+        Jammed = null; l.Swallowed = null; l.Pos = Pos + new Vector3(0, Top + .3f, 0); l.Resting = false;
+        float a = w.Rng.NextSingle() * MathF.Tau; l.Vel = new Vector3(MathF.Sin(a) * 2.5f, 5, MathF.Cos(a) * 2.5f);
+        Stun = 1.5f; NoSuck = 6;
+        w.Emit(Ev.Fixed, Pos, by != null ? $"The {by.Name} fixed the vacuum. Out popped the {l.Def.Name}" : $"The vacuum coughed up the {l.Def.Name}");
+    }
+
     public void Update(World w, float dt)
     {
         var start = Pos; Sucking = false;
+        if (Jammed != null)
+        {
+            jamT += dt; Delta = default; Spin += dt * MathF.Max(0, 3 - jamT) * 3; // brushes grind to a halt
+            if (jamT > (w.Humans.Count == 0 ? SelfClearAlone : SelfClear)) Unjam(w, null);
+            return;
+        }
         if (Stun > 0) { Stun -= dt; State = Mode.Patrol; path.Clear(); Delta = default; return; }
 
         Player? seen = null; float best = 1e9f;
@@ -321,6 +358,12 @@ public class Vacuum
         }
         Spin += dt * 9;
 
+        // Loot lying on the floor (not on display) gets hoovered up, and jams it.
+        NoSuck -= dt;
+        if (NoSuck <= 0) foreach (var l in w.Loots)
+            if (l.Loose && l.Pos.Y < Top + .3f && l.Missing && new Vector2(l.Pos.X - Pos.X, l.Pos.Z - Pos.Z).Length() < Radius + .1f)
+            { Jam(w, l); Delta = Pos - start; return; }
+
         foreach (var p in w.Players) if (p.Active && !w.InVent(p) && p.Riding != this && p.Pos.Y < Top - .25f) // down at floor level, not coming in to land on its back
         {
             var d = new Vector3(Pos.X - p.Pos.X, 0, Pos.Z - p.Pos.Z); float dist = d.Length();
@@ -375,7 +418,20 @@ public class Duster
 /// recently, and tidy up: any loot they see lying out of place gets picked up and put back where it was on display.</summary>
 public class Human
 {
-    public enum Mode { Patrol, Pause, Investigate, Chase, Search, Swing, Fetch, Stoop, Return, Place }
+    public enum Mode { Patrol, Pause, Investigate, Chase, Search, Swing, Fetch, Stoop, Return, Place, Fix, Mend }
+    /// <summary>A jammed vacuum they're on their way to fix (Fix), then kneeling to clear it (Mend).</summary>
+    public Vacuum? Fixing;
+    public const float MendTime = 2.6f;
+    /// <summary>Called when a vacuum chokes: drop what they're doing and go and fix it, unless they're busy chasing,
+    /// swinging or putting something back, in which case it's their next job.</summary>
+    public void Fix(World w, Vacuum v)
+    {
+        cantFix.Remove(v); if (Fixing is { Jammed: not null }) return;
+        Fixing = v;
+        if (State is Mode.Patrol or Mode.Pause or Mode.Search or Mode.Investigate or Mode.Fetch) StartFix();
+    }
+    readonly HashSet<Vacuum> cantFix = new(); Loot? popped;
+    void StartFix() { target = null; State = Mode.Fix; repath = 0; path.Clear(); at = 0; }
     /// <summary>The stray they're carrying back, the one they're going for, and every stray they know about.</summary>
     public Loot? Carrying; Loot? target; readonly HashSet<Loot> known = new(), unreachable = new();
     readonly Dictionary<Room, float> visited = new(); float clock, scan;
@@ -413,7 +469,7 @@ public class Human
 
     public void Hear(World w, Vector3 p)
     {
-        if (State is Mode.Chase or Mode.Swing or Mode.Stoop or Mode.Place) return;
+        if (State is Mode.Chase or Mode.Swing or Mode.Stoop or Mode.Place or Mode.Mend) return;
         if (State is Mode.Patrol or Mode.Pause) w.Emit(Ev.Lost, Pos, "?");
         State = Mode.Investigate; Timer = 10; Go(w, p);
     }
@@ -502,6 +558,35 @@ public class Human
                 }
                 if (Timer <= 0) { State = Mode.Pause; Timer = 1 + w.Rng.NextSingle(); }
                 break;
+            case Mode.Fix:
+                speed = Guard ? 4.4f : 4f; repath -= dt;
+                if (Fixing?.Jammed == null) { Fixing = null; State = Mode.Pause; Timer = .5f; break; }
+                {
+                    var off = Fixing.Pos - Pos; float fd = new Vector2(off.X, off.Z).Length();
+                    if (fd < R + Vacuum.Radius + 1.2f) { State = Mode.Mend; Timer = MendTime; break; }
+                    if (repath <= 0)
+                    {
+                        repath = 1; Go(w, w.Level.NearestFree(Fixing.Pos, true));
+                        if (path.Count == 0) { cantFix.Add(Fixing); Fixing = null; State = Mode.Pause; Timer = .8f; break; } // can't get there: it'll clear itself in time
+                    }
+                    // As close as the floor allows (it's under something, or tucked in a corner): reach over and fix it anyway.
+                    if (at >= path.Count && repath < .8f) { if (fd < 6) { State = Mode.Mend; Timer = MendTime; } else { cantFix.Add(Fixing); Fixing = null; State = Mode.Pause; Timer = .8f; } }
+                }
+                break;
+            case Mode.Mend:
+                Timer -= dt;
+                if (Fixing != null)
+                {
+                    var fp = Fixing.Pos - Pos; Yaw = World.TurnTo(Yaw, MathF.Atan2(fp.X, fp.Z), 4 * dt);
+                    if (Timer < .6f && Fixing.Jammed != null) { popped = Fixing.Jammed; Fixing.Unjam(w, this); }
+                }
+                // Watch where the piece lands, then go and put it back.
+                if (Timer <= 0 && (popped == null || popped.Resting || Timer < -3))
+                {
+                    if (popped is { Astray: true }) known.Add(popped);
+                    popped = null; Fixing = null; NextJob(w);
+                }
+                break;
             case Mode.Investigate:
                 speed = Guard ? 4.6f : 4.2f; Timer -= dt;
                 if (at >= path.Count) { State = Mode.Search; Timer = searchLong ? 5.5f : 3; searchLong = false; }
@@ -529,7 +614,7 @@ public class Human
         if (w.Overdrive) speed *= 1.1f;
 
         bool going = false;
-        if (at < path.Count && State is Mode.Patrol or Mode.Investigate or Mode.Chase or Mode.Fetch or Mode.Return)
+        if (at < path.Count && State is Mode.Patrol or Mode.Investigate or Mode.Chase or Mode.Fetch or Mode.Return or Mode.Fix)
         {
             var goal = path[at];
             var to = new Vector3(goal.X - Pos.X, 0, goal.Z - Pos.Z); float d = to.Length();
@@ -578,7 +663,7 @@ public class Human
         if (Gait < .15f) { float rest = MathF.Round(Phase / MathF.PI) * MathF.PI; Phase += (rest - Phase) * k; }
         if (MathF.Floor(Phase / MathF.PI) > MathF.Floor(before / MathF.PI) && Speed > .6f) w.Emit(Ev.Footfall, Pos); // a heel strike you can hear coming
         Busy += ((State == Mode.Pause && !Guard && Carrying == null ? 1 : 0) - Busy) * (1 - MathF.Exp(-4 * dt));
-        Bend += ((State == Mode.Stoop ? 1 : 0) - Bend) * (1 - MathF.Exp(-7 * dt));
+        Bend += ((State is Mode.Stoop or Mode.Mend ? 1 : 0) - Bend) * (1 - MathF.Exp(-7 * dt));
         Reaching += ((State == Mode.Place ? 1 : 0) - Reaching) * (1 - MathF.Exp(-7 * dt));
         Follow = MathF.Max(0, Follow - dt * 1.8f);
     }
@@ -649,6 +734,9 @@ public class Human
             if (path.Count == 0) { State = Mode.Place; Timer = 1.1f; ReachHigh = Math.Clamp((Carrying.Home.Y - 2) / 9, 0, 1); }
             return;
         }
+        // A choked vacuum comes before tidying.
+        if (Fixing?.Jammed == null) Fixing = w.Vacuums.Where(v => v.Jammed != null && !cantFix.Contains(v)).OrderBy(v => Vector3.DistanceSquared(v.Pos, Pos)).FirstOrDefault();
+        if (Fixing != null) { StartFix(); return; }
         target = Pick();
         if (target != null) { State = Mode.Fetch; repath = 0; path.Clear(); at = 0; return; }
         var here = w.Level.RoomAt(Pos);
@@ -1164,7 +1252,7 @@ public class World
     }
     public void Capture(Player p, Vacuum v)
     {
-        v.State = Vacuum.Mode.Search; v.Timer = 2.6f; v.Alert = 0; Capture(p, "Hoovered up!");
+        v.State = Vacuum.Mode.Search; v.Timer = 2.6f; v.Alert = 0; v.NoSuck = 4; Capture(p, "Hoovered up!");
     }
     public void Capture(Player p, string text)
     {
@@ -1197,7 +1285,7 @@ public class World
 
         foreach (var l in Loots)
         {
-            if (l.Gone || l.Resting || l.Holder != null || l.Carrier != null) continue;
+            if (l.Resting || !l.Loose) continue;
             l.Vel.Y -= 22 * dt; float hit = l.Vel.Length(); var vy = l.Vel.Y;
             var f = Physics.Move(Level, ref l.Pos, ref l.Vel, .22f, .4f, dt, false, out bool wall);
             if ((f != null || wall) && hit > 5)

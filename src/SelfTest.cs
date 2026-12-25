@@ -251,6 +251,39 @@ public static class SelfTest
         bool btnOk = btnHop == btnTries && btnRim == btnTries && btnHigh == btnTries;
         bool vacOk = vacTries >= 6 && vacCaught == vacTries && vacUnder >= vacSeats * .8f && vacChairsIn == 0 && btnOk && seenOk >= seenTries * .9f && seenTries >= 6;
         Console.WriteLine($"Vacuum under: {(vacOk ? "ok" : "FAILED")}, drives under {vacUnder}/{vacSeats} sofas, armchairs and benches, {vacChairsIn}/{vacChairs} chairs; caught {vacCaught}/{vacTries} bunnies hiding under them");
+        // Jamming: a vacuum that runs over loot on the floor swallows it and stalls (harmless meanwhile); the maid or guard
+        // walks over, kneels to fix it, out pops the piece, and they put it back where it belongs.
+        int jamTries = 0, jammed = 0, harmless = 0, fixedBy = 0, tidiedBack = 0; float fixMax = 0, jamTidyMax = 0;
+        for (int i = 0; i < 6; i++)
+        {
+            var jw = new World(5400 + i, 3, 1, new Upgrades(), i % 2 == 1); jw.Dusters.Clear(); jw.Cats.Clear();
+            var v = jw.Vacuums[0]; jw.Vacuums.Clear(); jw.Vacuums.Add(v); var jl = jw.Level; var jp = jw.Players[0]; var h = jw.Humans[0];
+            var room = jl.Rooms.OrderByDescending(r => Vector3.Distance(r.Centre, h.Pos)).First();
+            v.Pos = jl.NearestFree(room.Centre); v.Yaw = 0; v.Stun = 0;
+            var piece = jw.Loots.Where(l => l.Home.Y > 1).OrderBy(l => Vector3.Distance(l.Home, v.Pos)).First();
+            piece.Pos = v.Pos + new Vector3(0, 0, 1); piece.Vel = default; piece.Resting = true; jamTries++;
+            jp.Pos = jl.Start; jw.Lives = 9; // out in the garden, out of everyone's way
+            jw.Update(new PlayerInput[1], 1 / 60f); jw.Events.Clear();
+            if (v.Jammed != piece || piece.Loose) { Console.WriteLine($"  level {i}: the vacuum didn't swallow the {piece.Def.Name}"); continue; }
+            jammed++;
+            // Stalled: it sits still and a bunny right next to it is safe.
+            var at = v.Pos; jp.Pos = v.Pos + new Vector3(Vacuum.Radius + Player.R + .05f, .02f, 0); bool caught = false;
+            for (int f = 0; f < 120; f++) { jw.Update(new PlayerInput[1], 1 / 60f); caught |= jw.Events.Any(e => e.Kind == Ev.Captured); jw.Events.Clear(); }
+            if (!caught && Vector3.Distance(at, v.Pos) < .01f) harmless++;
+            jp.Pos = jl.Start;
+            float fixAt = -1, tidyAt = -1;
+            for (int f = 0; f < 60 * 150 && tidyAt < 0; f++)
+            {
+                jw.Update(new PlayerInput[1], 1 / 60f);
+                if (fixAt < 0 && jw.Events.Any(e => e.Kind == Ev.Fixed && e.Text.Contains("fixed"))) fixAt = f / 60f;
+                jw.Events.Clear();
+                if (fixAt >= 0 && piece.Pos == piece.Home && piece.Resting && piece.Carrier == null) tidyAt = f / 60f;
+            }
+            if (fixAt >= 0) { fixedBy++; fixMax = Math.Max(fixMax, fixAt); } else Console.WriteLine($"  level {i}: the {h.Name} never fixed the vacuum (vacuum at {v.Pos}, {h.Name} at {h.Pos}, {h.State})");
+            if (tidyAt >= 0) { tidiedBack++; jamTidyMax = Math.Max(jamTidyMax, tidyAt); } else if (fixAt >= 0) Console.WriteLine($"  level {i}: the {piece.Def.Name} never went back (at {piece.Pos}, {h.Name} {h.State})");
+        }
+        bool jamOk = jamTries >= 6 && jammed == jamTries && harmless == jamTries && fixedBy == jamTries && tidiedBack >= jamTries - 1;
+        Console.WriteLine($"Jam: {(jamOk ? "ok" : "FAILED")}, {jammed}/{jamTries} vacuums swallowed floor loot and stalled ({harmless} harmless meanwhile); the maid or guard fixed {fixedBy} (within {fixMax:0}s) and put {tidiedBack} pieces back (within {jamTidyMax:0}s)");
         bool onlineOk = Online();
         // People: the maid or guard can walk to every room, spots a bunny in plain view, and the swing lands.
         int stranded = 0;
@@ -556,7 +589,7 @@ public static class SelfTest
             foreach (var f in found.Take(4)) Console.WriteLine($"  level {i}{(lv.Museum ? " (museum)" : "")}: z-fight at {f}");
         }
         Console.WriteLine($"Flicker: {(fights == 0 ? "ok" : "FAILED")}, {fights} coplanar overlaps");
-        return bad == 0 && ok && loadOk && crawlOk && vacOk && onlineOk && sparkOk && lootOk && peopleOk && blocked == 0 && shut == 0 && binBad == 0 && lipStuck == 0 && catOk && fights == 0 ? 0 : 1;
+        return bad == 0 && ok && loadOk && crawlOk && vacOk && jamOk && onlineOk && sparkOk && lootOk && peopleOk && blocked == 0 && shut == 0 && binBad == 0 && lipStuck == 0 && catOk && fights == 0 ? 0 : 1;
     }
 
     /// <summary>Pairs of axis-aligned boxes whose same-facing faces share a plane and overlap, in different colours.</summary>

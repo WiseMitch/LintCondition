@@ -306,7 +306,7 @@ void main(){
 
         // Glints make loot readable from across the room.
         var toCam = cam.Position;
-        foreach (var l in w.Loots) if (!l.Gone && l.Holder == null && l.Carrier == null)
+        foreach (var l in w.Loots) if (l.Loose)
         {
             float tw = MathF.Sin(time * 2.2f + l.Spin * 3); if (tw < .2f && l.Def != w.Wanted) continue;
             float yaw = MathF.Atan2(toCam.X - l.Pos.X, toCam.Z - l.Pos.Z);
@@ -315,7 +315,7 @@ void main(){
         Rlgl.DisableDepthMask();
         Draw(glass, Matrix4x4.Identity, new Color(255, 255, 255, 34));
         BeginBlendMode(BlendMode.Additive);
-        foreach (var v in w.Vacuums) if (v.Stun <= 0)
+        foreach (var v in w.Vacuums) if (v.Stun <= 0 && v.Jammed == null)
         {
             var c = Mood(v); c.A = 14;
             Draw(cone, S(7.5f, 9.5f, 7.5f) * S(1, 1, .16f) * Rx(-MathF.PI / 2) * Ry(v.Yaw) * T(v.Eye), c);
@@ -334,15 +334,18 @@ void main(){
     /// <summary>Loot, enemies and bunnies. The first-person viewer's own bunny is skipped (it still casts a shadow).</summary>
     void Movers(World w, float time, Player? viewer = null)
     {
-        foreach (var l in w.Loots) if (!l.Gone && l.Holder == null && l.Carrier == null) Draw(loot[l.Def], S(1.25f) * Ry(l.Spin) * T(l.Pos), l.Chipped ? new Color(150, 140, 140, 255) : null);
+        foreach (var l in w.Loots) if (l.Loose) Draw(loot[l.Def], S(1.25f) * Ry(l.Spin) * T(l.Pos), l.Chipped ? new Color(150, 140, 140, 255) : null);
         foreach (var v in w.Vacuums)
         {
-            float wob = v.Stun > 0 ? MathF.Sin(time * 30) * .05f * MathF.Min(1, v.Stun) : v.State == Vacuum.Mode.Chase ? MathF.Sin(time * 50) * .015f : 0;
+            bool dead = v.Stun > 0 || v.Jammed != null;
+            // Jammed: a judder, and the piece it choked on sticking out of the top.
+            float wob = v.Jammed != null ? MathF.Sin(time * 47) * .012f : v.Stun > 0 ? MathF.Sin(time * 30) * .05f * MathF.Min(1, v.Stun) : v.State == Vacuum.Mode.Chase ? MathF.Sin(time * 50) * .015f : 0;
             var m = S(1, Vacuum.Top / Vacuum.ModelTop, 1) * Rz(wob) * Ry(v.Yaw) * T(v.Pos); Draw(vac, m); // a low-profile robot
-            var c = v.Stun > 0 ? new Color(60, 90, 130, 255) : Mood(v);
+            var c = dead ? new Color(60, 90, 130, 255) : Mood(v);
+            if (v.Jammed != null) Draw(loot[v.Jammed.Def], S(1.1f) * Rx(.5f) * Ry(v.Yaw) * T(v.Pos + new Vector3(0, Vacuum.Top - .25f, 0)), v.Jammed.Chipped ? new Color(150, 140, 140, 255) : null);
             for (int i = -1; i <= 1; i += 2)
             {
-                float open = v.Stun > 0 ? .06f : v.State == Vacuum.Mode.Chase ? .17f : .24f;
+                float open = dead ? .06f : v.State == Vacuum.Mode.Chase ? .17f : .24f;
                 Draw(ball, S(.26f, open, .08f) * T(i * .33f, .48f, 1.17f) * m, c);
                 Draw(brush, Ry(v.Spin * i) * T(i * .95f, .07f, .85f) * m);
             }

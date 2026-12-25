@@ -50,7 +50,10 @@ public class Audio
         fx[Ev.Pounce] = Make(.5f, t => (N() * MathF.Exp(-t * 7) * .35f + Sin(90 - t * 80, t) * MathF.Exp(-MathF.Max(0, t - .12f) * 25) * (t > .12f ? .5f : 0)) * .8f);
         // A crackle and a rising zing: you're fully charged.
         fx[Ev.Charged] = Make(.45f, t => ((N() > .82f ? N() : 0) * MathF.Exp(-t * 9) * .5f + Sin(900 + t * 1800, t) * MathF.Min(1, t * 30) * MathF.Exp(-t * 6) * .18f));
-        fx[Ev.Piano] = Make(.9f, t => (Sin(262, t) + Sin(524, t) * .5f + Sin(786, t) * .25f) * MathF.Exp(-t * 4) * .35f);
+        // A vacuum choking: a rattle that grinds down to a stall. And a spanner clink and a whirr back to life.
+        fx[Ev.Jam] = Make(.9f, t => (N() * .5f * (MathF.Sin(t * 90) > 0 ? 1 : .3f) + MathF.Sign(Sin(160 - t * 120, t)) * .4f) * MathF.Exp(-t * 3) * .3f);
+        fx[Ev.Fixed] = Make(.8f, t => ((t < .12f ? Sin(1900, t) + Sin(2700, t) * .6f : 0) * MathF.Exp(-t * 30) + (t > .25f ? Sin(110 + (t - .25f) * 300, t) * .5f : 0) * MathF.Min(1, (.8f - t) * 6)) * .25f);
+        fx[Ev.Piano] =Make(.9f, t => (Sin(262, t) + Sin(524, t) * .5f + Sin(786, t) * .25f) * MathF.Exp(-t * 4) * .35f);
         pluck = Make(.8f, t => (Sin(220, t) + Sin(440, t) * .35f + Sin(663, t) * .12f) * MathF.Exp(-t * 7) * .22f);
         bass = Make(.6f, t => (Sin(55, t) + Sin(110, t) * .5f) * MathF.Exp(-t * 6) * .4f);
         tick = Make(.03f, t => N() * MathF.Exp(-t * 200) * .1f);
