@@ -261,7 +261,10 @@ public static class SelfTest
         {
             var bw = new World(5300 + i, 3, 1, new Upgrades()); bw.Dusters.Clear(); bw.Humans.Clear(); bw.Cats.Clear();
             var v = bw.Vacuums[0]; bw.Vacuums.Clear(); bw.Vacuums.Add(v); var bp = bw.Players[0]; var bl = bw.Level;
-            var at = bl.NearestFree(bl.Rooms[i % bl.Rooms.Count].Centre); btnTries++;
+            // a spot with nothing overhead, so the drops from above land on the vacuum and not a table beside it
+            var at = Enumerable.Range(i, bl.Rooms.Count).Select(k => bl.NearestFree(bl.Rooms[k % bl.Rooms.Count].Centre))
+                .FirstOrDefault(p => !bl.Any(Physics.Body(p + new Vector3(0, .02f, 0), 1.6f, Vacuum.Top + 6)), bl.NearestFree(bl.Rooms[i % bl.Rooms.Count].Centre));
+            btnTries++;
             bool Stomped(Vector3 from, Vector2 move, bool hop)
             {
                 v.Pos = at; v.Yaw = 0; v.Stun = 0; v.State = Vacuum.Mode.Search; v.Timer = 99; bp.Pos = from; bp.Vel = default; bp.Riding = null; bp.Captured = 0; bp.Shaken = 0; bw.Lives = 9;
@@ -424,6 +427,42 @@ public static class SelfTest
             }
         }
         Console.WriteLine($"Views: {(blocked == 0 ? "ok" : "FAILED")}, {windows} windows and {hung} pictures in clear view across {levels} levels ({dropped} pictures left off where a fireplace or other feature stands)");
+        // Kitchen and bathroom: every house has both, behind real walls. The kitchen is at the back with the cat flap and has
+        // only doorways; the bathroom is off the street front with a single door, into a bedroom.
+        int roomFails = 0, kSpots = 0, bSpots = 0, houses = 0;
+        void RoomFail(string s) { roomFails++; if (roomFails <= 6) Console.WriteLine("  " + s); }
+        for (int i = 0; i < Math.Max(levels, 12); i++)
+        {
+            int night = 1 + i % 9; var lv = new Level(1300 + i * 29, night, false); houses++;
+            var k = lv.Kitchen; var b = lv.Bathroom;
+            if (k == null || b == null) { RoomFail($"house {i}: no kitchen or bathroom"); continue; }
+            if (k.Row != 0 || !k.Contains(new(lv.BackX, 0, 2), .1f)) RoomFail($"house {i}: the kitchen isn't at the back with the cat flap");
+            if (b.Front || b == k) RoomFail($"house {i}: the bathroom is on the street front");
+            var (kd, ko) = lv.Joins(k); var (bd, bo) = lv.Joins(b);
+            if (ko > 0 || kd == 0) RoomFail($"house {i}: the kitchen has {kd} doors and {ko} open walls");
+            if (bo > 0 || bd != 1) RoomFail($"house {i}: the bathroom has {bd} doors and {bo} open walls");
+            var bedNext = lv.Rooms.Any(r => r.T.Feature == Piece.Bed && Math.Abs(r.Col - b.Col) + Math.Abs(r.Row - b.Row) == 1);
+            if (!bedNext) RoomFail($"house {i}: no bedroom beside the bathroom");
+            kSpots += lv.Spots.Count(s => k.Contains(s)); bSpots += lv.Spots.Count(s => b.Contains(s));
+            if (lv.Rooms.Count != lv.Rooms.Select(r => r.Name).Distinct().Count()) RoomFail($"house {i}: two rooms share a name");
+        }
+        if (new Level(5, 3, true).Kitchen != null) RoomFail("the museum has a kitchen");
+        // The museum vault: at the back, one doorway (its door ajar) into the gallery in front, never a way in from outside,
+        // and stocked with nothing but vault treasures.
+        int vaultLoot = 0, museums = 0;
+        for (int i = 0; i < Math.Max(levels / 2, 8); i++)
+        {
+            var mw = new World(1700 + i * 31, 1 + i % 9, 1 + i % 4, new Upgrades(), true); var lv = mw.Level; var v = lv.Vault; museums++;
+            if (v == null) { RoomFail($"museum {i}: no vault"); continue; }
+            if (v.Row != 0 || v.Name != "Vault") RoomFail($"museum {i}: the vault isn't a back room");
+            var (vd, vo) = lv.Joins(v); if (vd != 1 || vo != 0) RoomFail($"museum {i}: the vault has {vd} doors and {vo} open walls");
+            if (v.Contains(new(lv.BackX, 0, 2), .1f) || v.Contains(new(lv.SideAt - lv.SideOut, 0, lv.SideZ), .1f) || lv.VentRoom == v) RoomFail($"museum {i}: a way in or the vent is in the vault");
+            if (lv.Views.Any(w => v.Contains(w.AlongX ? new(w.A0 / 2 + w.A1 / 2, 0, w.Face + w.Inward) : new(w.Face + w.Inward, 0, w.A0 / 2 + w.A1 / 2)))) RoomFail($"museum {i}: a window or painting in the vault");
+            var inside = mw.Loots.Where(l => v.Contains(l.Home)).ToList(); vaultLoot += inside.Count;
+            if (inside.Count < 3) RoomFail($"museum {i}: only {inside.Count} pieces in the vault");
+            if (inside.Any(l => !Catalogue.Vault.Contains(l.Def)) || mw.Loots.Any(l => !v.Contains(l.Home) && Catalogue.Vault.Contains(l.Def))) RoomFail($"museum {i}: vault treasure in the wrong place");
+        }
+        Console.WriteLine($"Rooms: {(roomFails == 0 ? "ok" : "FAILED")}, a walled-in kitchen and bathroom in all {houses} houses ({kSpots / houses} and {bSpots / houses} loot spots in them on average), and a vault in all {museums} museums holding {vaultLoot / Math.Max(1, museums)} treasures on average");
         // Entries: from the lawn in front of every way in, walking at it (climbing where needed) gets a bunny inside.
         int shut = 0, tried = 0;
         for (int i = 0; i < levels; i++)
@@ -619,7 +658,7 @@ public static class SelfTest
             foreach (var f in found.Take(4)) Console.WriteLine($"  level {i}{(lv.Museum ? " (museum)" : "")}: z-fight at {f}");
         }
         Console.WriteLine($"Flicker: {(fights == 0 ? "ok" : "FAILED")}, {fights} coplanar overlaps");
-        return bad == 0 && ok && loadOk && crawlOk && vacOk && jamOk && onlineOk && sparkOk && lootOk && peopleOk && blocked == 0 && shut == 0 && binBad == 0 && lipStuck == 0 && catOk && fights == 0 ? 0 : 1;
+        return bad == 0 && ok && loadOk && crawlOk && vacOk && jamOk && onlineOk && sparkOk && lootOk && peopleOk && blocked == 0 && roomFails == 0 && shut == 0 && binBad == 0 && lipStuck == 0 && catOk && fights == 0 ? 0 : 1;
     }
 
     /// <summary>Pairs of axis-aligned boxes whose same-facing faces share a plane and overlap, in different colours.</summary>

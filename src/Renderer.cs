@@ -90,7 +90,7 @@ void main(){
         rotor = new MeshBuilder().Add(new Prim(Shape.Box, default, new(2.2f, .05f, .2f), 0xE8D8B0FF)).Add(new Prim(Shape.Box, default, new(.2f, .05f, 2.2f), 0xE8D8B0FF)).Build();
         cone = One(new Prim(Shape.Cylinder, new(0, -.5f, 0), new(1.5f, 1, 1.5f), 0xFFFFFFFF, true, taper: .02f));
         glint = new MeshBuilder().Add(new Prim(Shape.Box, default, new(.03f, .5f, .03f), 0xFFFFFFFF, true)).Add(new Prim(Shape.Box, default, new(.34f, .03f, .03f), 0xFFFFFFFF, true)).Build();
-        foreach (var d in Catalogue.All.Concat(Catalogue.Museum)) loot[d] = new MeshBuilder().Add(d.Look).Build();
+        foreach (var d in Catalogue.All.Concat(Catalogue.Museum).Concat(Catalogue.Vault)) loot[d] = new MeshBuilder().Add(d.Look).Build();
         BuildPeople();
         BuildCat();
     }

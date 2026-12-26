@@ -1199,12 +1199,26 @@ public class World
         // Better loot sits higher up.
         var spots = Level.Spots.OrderBy(s => s.Y + Rng.NextSingle() * 4).ToList();
         int count = Math.Min(spots.Count, LootFor(night, players));
-        while (spots.Count > count) spots.RemoveAt(Rng.Next(spots.Count));
+        // The vault holds a handful of treasures (5, one more per player, unless the level is short of spots), and those always
+        // stay when the other spots are thinned out.
+        var vault = Level.Vault;
+        if (vault != null)
+        {
+            var inVault = spots.Where(s => vault.Contains(s)).ToList();
+            while (inVault.Count > 5 + players && spots.Count > count) { var s = inVault[Rng.Next(inVault.Count)]; inVault.Remove(s); spots.Remove(s); }
+        }
+        while (spots.Count > count)
+        {
+            int k = Rng.Next(spots.Count);
+            if (vault != null && vault.Contains(spots[k]) && spots.Any(s => !vault.Contains(s))) continue;
+            spots.RemoveAt(k);
+        }
         var cat = Level.Museum ? Catalogue.Museum : Catalogue.All;
         for (int i = 0; i < spots.Count; i++)
         {
             int t = Math.Clamp((int)((i + .5f) / spots.Count * cat.Length + Rng.NextSingle() * 3 - 1.5f), 0, cat.Length - 1);
-            Loots.Add(new Loot { Def = cat[t], Pos = spots[i], Home = spots[i], Spin = Rng.NextSingle() * 6.28f });
+            var def = vault != null && vault.Contains(spots[i]) ? Catalogue.Vault[Rng.Next(Catalogue.Vault.Length)] : cat[t];
+            Loots.Add(new Loot { Def = def, Pos = spots[i], Home = spots[i], Spin = Rng.NextSingle() * 6.28f });
         }
         Wanted = Loots[Rng.Next(Loots.Count / 2, Loots.Count)].Def;
         Total = Loots.Sum(l => l.Value(Wanted));
@@ -1397,5 +1411,13 @@ public static class Catalogue
         new() { Name = "Ruby Brooch", Value = 118, Weight = 2, Look = new[] { T(0,.08f,0,.6f,.12f,Gold), S(0,.16f,0,.36f,0xE02A48FF,.6f,true), S(.22f,.12f,.2f,.1f,0xF4F0E8FF), S(-.22f,.12f,.2f,.1f,0xF4F0E8FF) } },
         new() { Name = "Gold Death Mask", Value = 150, Weight = 4, Look = new[] { S(0,.5f,0,.8f,Gold,1.3f), B(0,.6f,.32f,.5f,.08f,.06f,0x2E4E8AFF), B(0,.32f,.34f,.24f,.06f,.06f,0x8A5A20FF), S(-.18f,.66f,.3f,.12f,0x2A2A2AFF), S(.18f,.66f,.3f,.12f,0x2A2A2AFF) } },
         new() { Name = "Little Crown", Value = 190, Weight = 4, Fragile = true, Look = new[] { C(0,.2f,0,.8f,.4f,Gold), T(0,.04f,0,.8f,.1f,0xC89830FF), S(0,.46f,.38f,.16f,0xE02A48FF,1,true), S(.38f,.46f,0,.16f,0x3A7AE0FF,1,true), S(-.38f,.46f,0,.16f,0x3AB06AFF,1,true), S(0,.5f,-.38f,.14f,0xF4F0E8FF) } },
+    };
+
+    /// <summary>What's kept in the museum vault: whatever sits in there is one of these instead.</summary>
+    public static readonly LootDef[] Vault =
+    {
+        new() { Name = "Bearer Bonds", Value = 110, Weight = 1, Look = new[] { B(0,.06f,0,.8f,.12f,.56f,0xE8E0C0FF), B(0,.13f,0,.82f,.03f,.12f,0xB03A3AFF), B(.05f,.15f,.02f,.76f,.03f,.5f,0xD8CFA8FF) } },
+        new() { Name = "Gold Bar", Value = 150, Weight = 5, Look = new[] { B(0,.16f,0,.9f,.32f,.46f,Gold), B(0,.34f,0,.7f,.06f,.3f,0xF8DC70FF), B(0,.34f,.05f,.3f,.02f,.1f,0xC89830FF) } },
+        new() { Name = "Uncut Diamond", Value = 220, Weight = 1, Fragile = true, Look = new[] { C(0,.12f,0,.6f,.24f,0xDDF4FFFF,1.5f), C(0,.36f,0,.9f,.26f,0xC8ECFFFF,.4f), S(0,.3f,0,.3f,0xFFFFFFFF,1,true) } },
     };
 }

@@ -764,6 +764,16 @@ public class Game
             for (int i = 0; i < 40; i++) { world.Update(new PlayerInput[1], 1 / 60f); world.Events.Clear(); }
             if (hm != null) { var mid = (hm.Pos + v.Pos) / 2; eyes[0].Cam = new Camera3D(mid + new Vector3(9, 8, 11), mid + new Vector3(0, 2, 0), Vector3.UnitY, 50, CameraProjection.Perspective); Snap("7h-maid-fixing"); }
         }
+        // The kitchen and the bathroom, each seen from both of its front corners, up near the ceiling.
+        foreach (var (rm, n) in new[] { (world.Level.Kitchen, "7i-kitchen"), (world.Level.Bathroom, "7j-bathroom") })
+        {
+            if (rm == null) continue;
+            for (int k = 0; k < 2; k++)
+            {
+                float ex = k == 0 ? rm.X0 + 1.2f : rm.X1 - 1.2f, ax = k == 0 ? rm.X1 - 2 : rm.X0 + 2;
+                eyes[0].Cam = new Camera3D(new(ex, 11.5f, rm.Z1 - 1.2f), new(ax, 2.5f, rm.Z0 + 2), Vector3.UnitY, 62, CameraProjection.Perspective); Snap(k == 0 ? n : n + "-2");
+            }
+        }
         // Round the side and back: an overview from behind, then the back way in and the side window close up.
         void Grounds(string n)
         {
@@ -782,7 +792,15 @@ public class Game
         for (int i = 0; i < 30; i++) { world.Update(new PlayerInput[1], 1 / 60f); Follow(0, .05f); } Snap("10-museum-plaza");
         eyes[0].Cam = new Camera3D(new(world.Level.W / 2, 40, world.Level.D + 16), new(world.Level.W / 2, 0, world.Level.D / 2 - 4), Vector3.UnitY, 50, CameraProjection.Perspective); Snap("11-museum-overview"); Grounds("11");
         var hall = world.Level.EntryRoom; Put(new Vector3(world.Level.DoorX, .1f, hall.Z1 - 3), 0, .05f); Snap("12-museum-hall");
-        var deep = world.Level.Rooms.First(r => r.Row == 0); Put(deep.Centre + new Vector3(0, .1f, (deep.Z1 - deep.Z0) / 2 - 2.5f), 0, -.1f); Snap("13-museum-gallery");
+        var deep = world.Level.Rooms.First(r => r.Row == 0 && r != world.Level.Vault); Put(deep.Centre + new Vector3(0, .1f, (deep.Z1 - deep.Z0) / 2 - 2.5f), 0, -.1f); Snap("13-museum-gallery");
+        // The vault: its door standing ajar, seen from the gallery, then the strongroom inside.
+        if (world.Level.Vault is Room vault)
+        {
+            var vd = world.Level.VaultDoorAt;
+            eyes[0].Cam = new Camera3D(vd + new Vector3(7, 7, 15), vd + new Vector3(0, 4, 0), Vector3.UnitY, 55, CameraProjection.Perspective); Snap("13b-vault-door");
+            eyes[0].Cam = new Camera3D(new(vault.X0 + 1.2f, 12, vault.Z1 - 1.2f), new(vault.X1 - 2, 2.5f, vault.Z0 + 2), Vector3.UnitY, 62, CameraProjection.Perspective); Snap("13d-vault-inside");
+            eyes[0].Cam = new Camera3D(new(vault.X1 - 1.2f, 12, vault.Z0 + 1.2f), new(vault.X0 + 2, 2.5f, vault.Z1 - 2), Vector3.UnitY, 62, CameraProjection.Perspective); Snap("13e-vault-inside-2");
+        }
         // The people on duty, seen from bunny height: the guard here, then the maid in a house.
         Kit(world.Cats[0], "16-museum-cat");
         Person(world.Humans[0], "14-guard");
