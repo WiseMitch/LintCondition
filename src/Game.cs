@@ -312,7 +312,8 @@ public class Game
                 int c = Menu(74 * s, 306 * s, $"Solo: night {save.Night}", $"Split-screen co-op: night {save.Night}", "Online co-op: up to 4 players", "How to play", save.Night > 1 || save.Cash > 0 ? "Start over from night 1" : "", "Quit");
                 if (c is 0 or 1) { players = c == 1 ? 2 : 1; ChooseHeist(Screen.Title); }
                 else if (c == 2) { netMsg = ""; Go(Screen.Online); }
-                else if (c == 3) Go(Screen.Help); else if (c == 4) { save = new SaveData { BestNight = save.BestNight, Lifetime = save.Lifetime, Sens = save.Sens, NetRoom = save.NetRoom, NetAddress = save.NetAddress, NetPort = save.NetPort, NetName = save.NetName, Online = save.Online }; Save(); } // the online run carries on else if (c == 5) quit = true;
+                else if (c == 3) Go(Screen.Help); else if (c == 4) { save = new SaveData { BestNight = save.BestNight, Lifetime = save.Lifetime, Sens = save.Sens, NetRoom = save.NetRoom, NetAddress = save.NetAddress, NetPort = save.NetPort, NetName = save.NetName, Online = save.Online }; Save(); } // (the online run carries on)
+                else if (c == 5) quit = true;
                 Text($"Cash ${save.Cash}   Furthest night {save.BestNight}   Lifetime haul ${save.Lifetime}", 74 * s, H - 50 * s, 20 * s, Dim); break;
             case Screen.Help: Help(W, H, s); break;
             case Screen.Pause:
