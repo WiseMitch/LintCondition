@@ -8,7 +8,9 @@ public class SaveData { public int Night { get; set; } = 1; public int Cash { ge
     /// <summary>Player 2's own upgrades in split-screen (paid for from the same savings).</summary>
     public Upgrades Up2 { get; set; } = new(); public float Sens { get; set; } = 1; public float Volume { get; set; } = .7f;
     /// <summary>Last online room, host address and port typed in (never the password).</summary>
-    public string NetRoom { get; set; } = ""; public string NetAddress { get; set; } = ""; public int NetPort { get; set; } = SecureLink.Port; }
+    public string NetRoom { get; set; } = ""; public string NetAddress { get; set; } = ""; public int NetPort { get; set; } = SecureLink.Port;
+    /// <summary>The name other players see over this player's bunny online.</summary>
+    public string NetName { get; set; } = ""; }
 
 public class Game
 {
@@ -28,7 +30,7 @@ public class Game
     int[] local = { 0 };
     // Online play: hosting, or a guest in someone else's game (never both), plus a join in progress and the last problem.
     HostSession? host; ClientSession? guest; Task<SecureLink>? joining; string netMsg = "", joinAddress = "";
-    readonly string[] hostForm = { "", "", "" }, joinForm = { "", "", "" };
+    readonly string[] hostForm = { "", "", "", "" }, joinForm = { "", "", "", "" }; // the last field of each is your name
     bool Online => host != null || guest != null;
     /// <summary>Which keyboard controls a player uses: player 1's, or player 2's in split-screen.</summary>
     int Slot(int id) => Online ? 0 : Array.IndexOf(local, id) is int k and >= 0 ? k : 0;
@@ -60,7 +62,7 @@ public class Game
     {
         int s = seed ?? Random.Shared.Next(), night = museum ? MuseumNight : save.Night;
         // Hosting: everyone in the room comes along, each on their own computer. Otherwise one or two on this screen.
-        if (host != null) { world = host.Begin(s, night, museum, save.Up); players = world.Players.Count; local = new[] { 0 }; }
+        if (host != null) { world = host.Begin(s, night, museum, save.Up, save.NetName); players = world.Players.Count; local = new[] { 0 }; }
         else { world = new World(s, night, players, save.Up, museum, new[] { save.Up, save.Up2 }); local = players == 2 ? new[] { 0, 1 } : new[] { 0 }; }
         Begin();
     }
@@ -192,7 +194,7 @@ public class Game
         if (host != null && screen is not (Screen.Play or Screen.Pause)) host.Lobby();
         if (guest != null && screen is not (Screen.Play or Screen.Pause))
         {
-            guest.SendKit(save.Up.Levels); // the host fits this guest's bunny out with what they bought
+            guest.SendKit(save.Up.Levels, save.NetName); // the host fits this guest's bunny out with what they bought
             var evs = new List<Event>(); guest.Pump(evs);
             if (guest.Ended != null) { LeaveOnline(guest.Ended); return; }
             if (guest.NewNight && guest.World != null) { guest.NewNight = false; world = guest.World; players = world.Players.Count; local = new[] { guest.You }; museum = world.Level.Museum; Begin(); }
@@ -429,8 +431,8 @@ public class Game
         Text("Everyone needs the room name and password. The link is encrypted end to end.", x, 158 * s, 20 * s, Dim);
         int c = Menu(x, 220 * s, "Host a game", "Join a game", "Back");
         if (netMsg != "") Text(netMsg, x, 390 * s, 20 * s, Rose);
-        if (c == 0) { hostForm[0] = hostForm[0] == "" ? save.NetRoom : hostForm[0]; hostForm[2] = save.NetPort.ToString(); netMsg = ""; Go(Screen.HostForm); }
-        else if (c == 1) { joinForm[0] = joinForm[0] == "" ? save.NetAddress : joinForm[0]; joinForm[1] = joinForm[1] == "" ? save.NetRoom : joinForm[1]; netMsg = ""; Go(Screen.JoinForm); }
+        if (c == 0) { hostForm[0] = hostForm[0] == "" ? save.NetRoom : hostForm[0]; hostForm[2] = save.NetPort.ToString(); hostForm[3] = hostForm[3] == "" ? save.NetName : hostForm[3]; netMsg = ""; Go(Screen.HostForm); }
+        else if (c == 1) { joinForm[0] = joinForm[0] == "" ? save.NetAddress : joinForm[0]; joinForm[1] = joinForm[1] == "" ? save.NetRoom : joinForm[1]; joinForm[3] = joinForm[3] == "" ? save.NetName : joinForm[3]; netMsg = ""; Go(Screen.JoinForm); }
         else if (c == 2 || IsKeyPressed(KeyboardKey.Escape)) Go(Screen.Title);
     }
 
@@ -440,8 +442,8 @@ public class Game
         Text("HOST A GAME", x, 60 * s, 50 * s, Gold);
         Text("Pick a room name and a password (8+ characters) and tell your friends both. Only players", x, 130 * s, 20 * s, Paper);
         Text("with both get in, and the password itself never crosses the network.", x, 156 * s, 20 * s, Paper);
-        int c = Form(x, 210 * s, new[] { "Room name", "Password", "Port" }, hostForm, new[] { false, true, false }, "Open the room", "Back");
-        if (netMsg != "") Text(netMsg, x, 520 * s, 20 * s, Rose);
+        int c = Form(x, 210 * s, new[] { "Room name", "Password", "Port", "Your name" }, hostForm, new[] { false, true, false, false }, "Open the room", "Back");
+        if (netMsg != "") Text(netMsg, x, 566 * s, 20 * s, Rose);
         if (c == 1 || IsKeyPressed(KeyboardKey.Escape)) { netMsg = ""; Go(Screen.Online); return; }
         if (c != 0) return;
         string room = hostForm[0].Trim(), pw = hostForm[1];
@@ -450,7 +452,7 @@ public class Game
         if (!int.TryParse(hostForm[2], out int port) || port is < 1024 or > 65535) { netMsg = "The port should be a number from 1024 to 65535 (27015 is usual)"; return; }
         try { host = new HostSession(room, pw, port); }
         catch (Exception e) { netMsg = $"Couldn't open port {port}: {e.Message}"; return; }
-        save.NetRoom = room; save.NetPort = port; Save(); hostForm[1] = "";
+        save.NetRoom = room; save.NetPort = port; save.NetName = hostForm[3] = Net.CleanName(hostForm[3]); Save(); hostForm[1] = "";
         players = 1; local = new[] { 0 }; netMsg = ""; Go(Screen.Lobby);
     }
 
@@ -463,14 +465,14 @@ public class Game
         // A pasted join link fills in the room as well.
         if (Net.ParseLink(joinForm[0], out var la, out var lp, out var lr)) { joinForm[0] = lp == SecureLink.Port ? la : $"{(la.Contains(':') ? $"[{la}]" : la)}:{lp}"; if (lr != "") joinForm[1] = lr; }
         bool busy = joining != null;
-        int c = Form(x, 210 * s, new[] { "Host address", "Room name", "Password" }, joinForm, new[] { false, false, true }, busy ? "Connecting..." : "Join", "Back");
-        if (netMsg != "") Text(netMsg, x, 520 * s, 20 * s, Rose);
+        int c = Form(x, 210 * s, new[] { "Host address", "Room name", "Password", "Your name" }, joinForm, new[] { false, false, true, false }, busy ? "Connecting..." : "Join", "Back");
+        if (netMsg != "") Text(netMsg, x, 566 * s, 20 * s, Rose);
         if (c == 1 || IsKeyPressed(KeyboardKey.Escape)) { joining = null; netMsg = ""; Go(Screen.Online); return; }
         if (c != 0 || busy) return;
         if (!Net.SplitHost(joinForm[0], out var addr, out int port)) { netMsg = "Type the host's address, like 192.168.1.20 or 192.168.1.20:27015"; return; }
         string room = joinForm[1].Trim(), pw = joinForm[2];
         if (room.Length == 0 || pw.Length == 0) { netMsg = "Fill in the room name and password"; return; }
-        save.NetAddress = joinForm[0].Trim(); save.NetRoom = room; Save(); netMsg = ""; joinAddress = addr;
+        save.NetAddress = joinForm[0].Trim(); save.NetRoom = room; save.NetName = joinForm[3] = Net.CleanName(joinForm[3]); Save(); netMsg = ""; joinAddress = addr;
         joining = Task.Run(() => SecureLink.Connect(addr, port, room, pw));
     }
 
@@ -494,7 +496,7 @@ public class Game
         // Friends on the internet need the public address; the link uses it once the router has agreed to forward the port.
         string addr = pub ?? ips.FirstOrDefault() ?? "your-address", link = Net.Link(addr, host.Net.Port, host.Net.Room);
         Text($"ROOM: {host.Net.Room}", x, 50 * s, 46 * s, Gold);
-        Text($"{host.Players} of {World.MaxPlayers} players in: you (player 1){string.Concat(Enumerable.Range(2, host.Guests).Select(i => $", player {i}"))}", x, 112 * s, 20 * s, Paper);
+        Text($"{host.Players} of {World.MaxPlayers} players in: you{(save.NetName != "" ? $" ({save.NetName})" : "")}{string.Concat(host.Net.Peers.Where(q => !q.Link.Closed).Select((q, i) => $", {(q.Name != "" ? q.Name : $"player {i + 2}")}"))}", x, 112 * s, 20 * s, Paper);
         Text(pub != null ? $"Over the internet: join at {port(pub)}" : $"Over the internet: {host.Net.Forwarding}", x, 150 * s, 20 * s, pub != null ? Paper : Gold);
         if (pub == null && host.Net.Forwarding.Contains("by hand")) Text($"(Forward TCP port {host.Net.Port} to {ips.FirstOrDefault() ?? "this PC"} in your router's settings, then use its public address.)", x, 174 * s, 20 * s, Dim);
         Text($"Same house or network: join at {(ips.Count > 0 ? string.Join(" or ", ips.Take(2).Select(i => port(i))) : "this PC's address")}", x, 202 * s, 20 * s, Paper);
@@ -579,6 +581,20 @@ public class Game
         if (world.Level.Inside(p.Pos)) { if (world.VentFound && Vector3.Distance(p.Pos, vent) > 5) Marker(vent, "VENT", Mint); }
         else foreach (var (pos, name) in world.Level.Entries) if (Vector3.Distance(p.Pos, pos) > 2.5f) Marker(pos, name, Gold);
         var here = world.Level.RoomAt(p.Pos); if (here != null) e.Room = here.Name; else if (!world.Level.Inside(p.Pos)) e.Room = world.Level.OutsideName(p.Pos);
+        // Online: a small name tag over another player's bunny while you're looking at them (and can see them).
+        if (Online)
+        {
+            var fwd = Vector3.Normalize(e.Cam.Target - e.Cam.Position); var me = Viewed(i);
+            foreach (var o in world.Players)
+            {
+                if (o.Id == p.Id || o == me || o.Out) continue;
+                var a = o.Pos + new Vector3(0, 1.3f, 0); var to = a - e.Cam.Position; float dist = to.Length();
+                if (dist > 30 || dist < .5f || !Front(a)) continue;
+                float cos = Vector3.Dot(to / dist, fwd), need = MathF.Cos(MathF.Max(.14f, MathF.Atan(1.6f / dist))); // about 8 degrees, wider up close
+                if (cos < need || !world.Level.Sees(e.Cam.Position, o.Centre)) continue;
+                var at = Proj(a); Text(o.Label, at.X, at.Y - 18 * s, 16 * s, Fade(Paper, Math.Clamp((cos - need) / (1 - need) * 4, .45f, 1)), .5f);
+            }
+        }
         foreach (var v in world.Vacuums)
         {
             var a = v.Pos + new Vector3(0, 2.1f, 0); if (!Front(a) || Vector3.Distance(a, e.Cam.Position) > 34) continue; var q = Proj(a);
@@ -668,16 +684,16 @@ public class Game
         TitleCam(); time = 1; Snap("1-title"); Go(Screen.Help); Snap("2-help"); Go(Screen.Shop); Snap("3-shop"); players = 2; shopFor = 1; save.Up2.Levels[3] = 1; Snap("3b-shop-player-2"); players = 1; shopFor = 0; ChooseHeist(Screen.Title); Snap("3a-heist");
         // The online screens: the choice, both forms, and a lobby (hosted on this PC only).
         Go(Screen.Online); Snap("3b-online");
-        hostForm[0] = "Attic Heist"; hostForm[1] = "dusty-bunny-42"; hostForm[2] = "27015"; Go(Screen.HostForm); Snap("3c-host");
-        joinForm[0] = "192.168.1.20"; joinForm[1] = "Attic Heist"; joinForm[2] = "dusty-bunny-42"; Go(Screen.JoinForm); menu = 2; Snap("3d-join");
+        hostForm[0] = "Attic Heist"; hostForm[1] = "dusty-bunny-42"; hostForm[2] = "27015"; hostForm[3] = "Biscuit"; Go(Screen.HostForm); Snap("3c-host");
+        joinForm[0] = "192.168.1.20"; joinForm[1] = "Attic Heist"; joinForm[2] = "dusty-bunny-42"; joinForm[3] = "Pip"; Go(Screen.JoinForm); menu = 2; Snap("3d-join");
         host = new HostSession("Attic Heist", "dusty-bunny-42", 0, loopbackOnly: true); Go(Screen.Lobby); Snap("3e-lobby"); LeaveOnline(); Go(Screen.Title);
         // This game as a guest in someone else's: the lobby, then a night streamed from a host running here alongside.
         using (var other = new HostSession("Den", "fluffy-paws-9", 0, loopbackOnly: true))
         {
-            guest = new ClientSession(SecureLink.Connect("127.0.0.1", other.Net.Port, "Den", "fluffy-paws-9"), "127.0.0.1");
+            save.NetName = "Pip"; guest = new ClientSession(SecureLink.Connect("127.0.0.1", other.Net.Port, "Den", "fluffy-paws-9"), "127.0.0.1");
             for (int i = 0; i < 100 && other.Guests < 1; i++) Thread.Sleep(20);
             other.Lobby(); Go(Screen.Lobby); for (int i = 0; i < 10; i++) { Thread.Sleep(10); NetIdle(); } Snap("3f-guest-lobby");
-            var hw = other.Begin(9, 3, false, new Upgrades()); var hp = new PlayerInput[World.MaxPlayers];
+            var hw = other.Begin(9, 3, false, new Upgrades(), "Biscuit"); var hp = new PlayerInput[World.MaxPlayers];
             for (int i = 0; i < 20 && screen != Screen.Play; i++) { Thread.Sleep(20); NetIdle(); }
             for (int f = 0; f < 90; f++)
             {
@@ -685,6 +701,8 @@ public class Game
                 Thread.Sleep(5); Play(1 / 60f, false);
             }
             eyes[local[0]].Yaw = MathF.PI; Follow(local[0], 1); Snap("3g-guest-night");
+            // Looking at the host's bunny shows their name.
+            { var d = world.Players[0].Pos - world.Players[local[0]].Pos; eyes[local[0]].Yaw = MathF.Atan2(-d.X, -d.Z); eyes[local[0]].Pitch = -.05f; Follow(local[0], 1); Snap("3h-name-tag"); }
             LeaveOnline(); Go(Screen.Title);
         }
         StartNight(5); var p = world.Players[0]; for (int i = 0; i < 30; i++) { world.Update(new PlayerInput[1], 1 / 60f); Follow(0, .05f); } Snap("4-start");

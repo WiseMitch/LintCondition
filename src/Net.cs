@@ -163,7 +163,7 @@ public sealed class SecureLink : IDisposable
 /// <summary>A hosted game: listens for players, checks their room name and password, and keeps the ones who got in.</summary>
 public sealed class NetHost : IDisposable
 {
-    public sealed class Peer { public SecureLink Link = null!; public int Id; public Upgrades Kit = new(); }
+    public sealed class Peer { public SecureLink Link = null!; public int Id; public Upgrades Kit = new(); public string Name = ""; }
     public readonly string Room; public readonly int Port;
     readonly TcpListener listener; readonly byte[] salt, pwKey; readonly List<Peer> peers = new(); readonly Dictionary<string, (int n, DateTime t)> fails = new();
     /// <summary>Taking new players (in the lobby). Once a night starts, newcomers are turned away.</summary>
@@ -306,7 +306,14 @@ public static class Net
     public static byte[] Lobby(int players, int you) => Pack(Msg.Lobby, w => { w.Write((byte)players); w.Write((byte)you); });
     /// <summary>A night to start. <see cref="Print"/> is a fingerprint of the house and loot it builds, so a guest on a different
     /// version of the game finds out straight away instead of playing in a different house.</summary>
-    public record struct StartInfo(int Seed, int Night, int Players, bool Museum, int You, int[] Up, ulong Print = 0);
+    public record struct StartInfo(int Seed, int Night, int Players, bool Museum, int You, int[] Up, ulong Print = 0, string[]? Names = null);
+    public const int NameMax = 16;
+    /// <summary>A player name made safe to show: printable characters only, trimmed, at most <see cref="NameMax"/> long.</summary>
+    public static string CleanName(string? s)
+    {
+        var t = new string((s ?? "").Where(ch => ch >= 32 && ch < 127).ToArray()).Trim();
+        return t.Length > NameMax ? t[..NameMax].TrimEnd() : t;
+    }
     public static ulong Fingerprint(World w)
     {
         ulong h = 1469598103934665603;
@@ -320,15 +327,19 @@ public static class Net
         return h;
     }
     /// <summary>Up holds every player's upgrade levels, five per player in player order: each bunny has its own.</summary>
-    public static byte[] Start(StartInfo s) => Pack(Msg.Start, w => { w.Write(s.Seed); w.Write(s.Night); w.Write((byte)s.Players); w.Write(s.Museum); w.Write((byte)s.You); w.Write((byte)s.Up.Length); foreach (var u in s.Up) w.Write((byte)u); w.Write(s.Print); });
+    public static byte[] Start(StartInfo s) => Pack(Msg.Start, w => { w.Write(s.Seed); w.Write(s.Night); w.Write((byte)s.Players); w.Write(s.Museum); w.Write((byte)s.You); w.Write((byte)s.Up.Length); foreach (var u in s.Up) w.Write((byte)u); w.Write(s.Print);
+        var names = s.Names ?? Array.Empty<string>(); w.Write((byte)names.Length); foreach (var n in names) w.Write(CleanName(n)); });
     public static StartInfo ReadStart(BinaryReader r)
     {
         var s = new StartInfo(r.ReadInt32(), r.ReadInt32(), r.ReadByte(), r.ReadBoolean(), r.ReadByte(), Array.Empty<int>());
         var up = new int[r.ReadByte()]; for (int i = 0; i < up.Length; i++) up[i] = r.ReadByte();
-        return s with { Up = up, Print = r.ReadUInt64() };
+        s = s with { Up = up, Print = r.ReadUInt64() };
+        var names = new string[r.ReadByte()]; for (int i = 0; i < names.Length; i++) names[i] = CleanName(r.ReadString());
+        return s with { Names = names };
     }
-    /// <summary>A guest's upgrade levels, sent to the host whenever they change, so the guest's bunny gets what they bought.</summary>
-    public static byte[] Kit(int[] levels) => Pack(Msg.Kit, w => { foreach (var l in levels.Take(5)) w.Write((byte)l); });
+    /// <summary>A guest's upgrade levels and name, sent to the host whenever they change, so the guest's bunny gets what they
+    /// bought and the others see who it is.</summary>
+    public static byte[] Kit(int[] levels, string name = "") => Pack(Msg.Kit, w => { foreach (var l in levels.Take(5)) w.Write((byte)l); w.Write(CleanName(name)); });
     /// <summary>Split a Start message's levels into one set of upgrades per player.</summary>
     public static List<Upgrades> Kits(int[] up, int players) => Enumerable.Range(0, players).Select(i => Upgrades.From(up.Skip(i * 5).Take(5))).ToList();
 
@@ -492,12 +503,16 @@ public sealed class HostSession : IDisposable
     {
         if (m.Length == 0) return;
         if (m[0] == (byte)Msg.Bye) p.Link.Close("Left");
-        else if (m[0] == (byte)Msg.Kit && m.Length >= 6) p.Kit = Upgrades.From(m.Skip(1).Take(5).Select(b => (int)b));
+        else if (m[0] == (byte)Msg.Kit && m.Length >= 6)
+        {
+            p.Kit = Upgrades.From(m.Skip(1).Take(5).Select(b => (int)b));
+            try { p.Name = m.Length > 6 ? LintCondition.Net.CleanName(new BinaryReader(new MemoryStream(m, 6, m.Length - 6)).ReadString()) : ""; } catch (Exception e) when (e is EndOfStreamException or IOException) { }
+        }
     }
 
     /// <summary>Start a night for everyone in the lobby, each with the upgrades they bought (the host's are
     /// <paramref name="up"/>). Newcomers are turned away until it's back to the lobby.</summary>
-    public World Begin(int seed, int night, bool museum, Upgrades up)
+    public World Begin(int seed, int night, bool museum, Upgrades up, string name = "")
     {
         Net.Open = false;
         var ps = Net.Peers.Where(p => !p.Link.Closed).Take(NetHost.MaxGuests).ToList(); int n = ps.Count + 1;
@@ -505,8 +520,10 @@ public sealed class HostSession : IDisposable
         seat.Clear(); for (int i = 0; i < ps.Count; i++) { ps[i].Id = i + 1; seat[ps[i]] = i + 1; }
         var kits = new List<Upgrades> { up }; kits.AddRange(ps.Select(p => p.Kit));
         World = new World(seed, night, n, up, museum, kits); baseline = new(); outbox.Clear(); since = 1;
+        var names = new List<string> { LintCondition.Net.CleanName(name) }; names.AddRange(ps.Select(p => p.Name));
+        for (int i = 0; i < n; i++) World.Players[i].Name = names[i];
         ulong print = LintCondition.Net.Fingerprint(World); var levels = kits.SelectMany(k => k.Levels).ToArray();
-        foreach (var p in ps) p.Link.Send(LintCondition.Net.Start(new(seed, night, n, museum, seat[p], levels, print)));
+        foreach (var p in ps) p.Link.Send(LintCondition.Net.Start(new(seed, night, n, museum, seat[p], levels, print, names.ToArray())));
         return World;
     }
     /// <summary>Back to the lobby between nights (or after one), letting new players in again.</summary>
@@ -580,6 +597,7 @@ public sealed class ClientSession : IDisposable
                     case Msg.Start:
                         var s = Net.ReadStart(r); int n = Math.Clamp(s.Players, 1, World.MaxPlayers); var kits = Net.Kits(s.Up, n);
                         You = s.You; World = new World(s.Seed, s.Night, n, kits[0], s.Museum, kits); NewNight = true; held = default;
+                        for (int i = 0; i < n && s.Names != null && i < s.Names.Length; i++) World.Players[i].Name = s.Names[i];
                         if (Net.Fingerprint(World) != s.Print) { World = null; NewNight = false; Ended = "Your game doesn't build the same house as the host's. Are you both on the same version?"; Link.Close(Ended); return; }
                         break;
                     case Msg.Snap: if (World != null) Net.ApplySnap(r, World, events); break;
@@ -598,11 +616,11 @@ public sealed class ClientSession : IDisposable
         since = 0; Link.Send(Net.Input(held)); held = default;
     }
     public void Dispose() { Link.Send(Net.Bye()); Thread.Sleep(30); Link.Close(); }
-    int[]? sentKit;
-    /// <summary>Tell the host this player's upgrade levels, if they've changed since last time.</summary>
-    public void SendKit(int[] levels)
+    int[]? sentKit; string? sentName;
+    /// <summary>Tell the host this player's upgrade levels and name, if they've changed since last time.</summary>
+    public void SendKit(int[] levels, string name = "")
     {
-        if (sentKit != null && sentKit.SequenceEqual(levels)) return;
-        sentKit = levels.ToArray(); Link.Send(Net.Kit(sentKit));
+        if (sentKit != null && sentKit.SequenceEqual(levels) && sentName == name) return;
+        sentKit = levels.ToArray(); sentName = name; Link.Send(Net.Kit(sentKit, name));
     }
 }

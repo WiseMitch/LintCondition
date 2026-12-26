@@ -693,9 +693,9 @@ public static class SelfTest
             // Everyone brings their own upgrades: the host has Extra Fluff 2, guest 1 Extra Fluff 1 and Tailwind 3, guest 2
             // Spare Lint 2, guest 3 nothing.
             var up = new Upgrades(); up.Levels[1] = 2;
-            guests[0].SendKit(new[] { 0, 1, 0, 3, 0 }); guests[1].SendKit(new[] { 0, 0, 0, 0, 2 }); guests[2].SendKit(new int[5]);
+            guests[0].SendKit(new[] { 0, 1, 0, 3, 0 }, "Pip"); guests[1].SendKit(new[] { 0, 0, 0, 0, 2 }, "  Sir Fluffington the Third\n"); guests[2].SendKit(new int[5]);
             Thread.Sleep(150); host.Lobby();
-            var w = host.Begin(777, 3, false, up); Thread.Sleep(150);
+            var w = host.Begin(777, 3, false, up, "Biscuit"); Thread.Sleep(150);
             foreach (var g in guests) g.Pump(stray);
             if (guests.Any(g => g.World == null || g.World.Players.Count != 4)) Fail("guests didn't start the night");
             else
@@ -703,6 +703,9 @@ public static class SelfTest
                 var cap = w.Players.Select(p => p.Capacity).ToArray(); bool fast = w.Players[1].SpeedMul > 1.2f && w.Players[0].SpeedMul == 1 && w.Players[2].SpeedMul == 1;
                 if (!cap.SequenceEqual(new[] { 15, 12, 9, 9 }) || !fast || w.Lives != 3 + 3 + 2) Fail($"each player's own upgrades: carry {string.Join("/", cap)}, lives {w.Lives}");
                 if (guests.Any(g => !g.World!.Players.Select(p => p.Capacity).SequenceEqual(cap) || g.World.Lives != w.Lives)) Fail("a guest's copy has different upgrades");
+                // Names: everyone sees the same ones, tidied up (printable, at most 16 characters), with a fallback for no name.
+                var names = w.Players.Select(p => p.Label).ToArray(); var want = new[] { "Biscuit", "Pip", "Sir Fluffington", "Player 4" };
+                if (!names.SequenceEqual(want) || guests.Any(g => !g.World!.Players.Select(p => p.Label).SequenceEqual(want))) Fail($"names: host sees {string.Join("/", names)}, guests see {string.Join(" | ", guests.Select(g => string.Join("/", g.World!.Players.Select(p => p.Label))))}");
             }
             if (ok)
             {

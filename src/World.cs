@@ -109,6 +109,9 @@ public class Player
     /// <summary>This bunny's own upgrades (set by <see cref="Upgrades.Apply"/>): carrying capacity, cling time, footstep
     /// volume and speed.</summary>
     public int Capacity = 9; public float ClingTime = 2.1f, Quiet = 1, SpeedMul = 1;
+    /// <summary>The name this player picked for online play ("" if none). Shown over their bunny to the others.</summary>
+    public string Name = "";
+    public string Label => Name != "" ? Name : $"Player {Id + 1}";
     public bool Heavy(World w) => Weight >= Capacity * HeavyAt;
     public bool CanClimb => Weight < ClimbLimit;
     public bool Active => !Out && Captured <= 0;
