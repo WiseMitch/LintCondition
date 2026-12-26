@@ -30,14 +30,19 @@ public class Upgrades
     public int[] Levels { get; set; } = new int[5];
     public static readonly (string Name, string Text, int Cost)[] Info =
     {
-        ("Static Charge", "Cling to walls for longer", 90),
-        ("Extra Fluff", "Carry 3 more weight", 110),
-        ("Felt Feet", "Footsteps are 25% quieter", 80),
-        ("Tailwind", "Move 7% faster", 100),
-        ("Spare Lint", "One more life each night", 140),
+        ("Static Charge", "Cling to walls for longer", 150),
+        ("Extra Fluff", "Carry 3 more weight", 180),
+        ("Felt Feet", "Footsteps are 25% quieter", 130),
+        ("Tailwind", "Move 7% faster", 170),
+        ("Spare Lint", "One more life each night", 240),
     };
-    public int Cost(int i) => Info[i].Cost * (Levels[i] + 1);
+    /// <summary>Each level costs more than the last: 1x, then 3x, then 6x the base price.</summary>
+    public int Cost(int i) => Info[i].Cost * (Levels[i] + 1) * (Levels[i] + 2) / 2;
     public const int Max = 3;
+    /// <summary>A copy with every level kept within 0..Max (for levels that came over the network).</summary>
+    public static Upgrades From(IEnumerable<int> levels) { var u = new Upgrades(); int i = 0; foreach (var l in levels.Take(5)) u.Levels[i++] = Math.Clamp(l, 0, Max); return u; }
+    /// <summary>Fit a bunny out with these: each player's upgrades are their own.</summary>
+    public void Apply(Player p) { p.ClingTime = 2.1f + .5f * Levels[0]; p.Capacity = 9 + 3 * Levels[1]; p.Quiet = 1 - .25f * Levels[2]; p.SpeedMul = 1 + .07f * Levels[3]; }
 }
 
 public static class Physics
@@ -101,7 +106,10 @@ public class Player
     public float Height => Creeping ? CrouchH : H;
     public Vector3 Centre => Pos + new Vector3(0, .45f, 0);
     public int Weight { get { int w = 0; foreach (var l in Held) w += l.Def.Weight; return w; } }
-    public bool Heavy(World w) => Weight >= w.Capacity * HeavyAt;
+    /// <summary>This bunny's own upgrades (set by <see cref="Upgrades.Apply"/>): carrying capacity, cling time, footstep
+    /// volume and speed.</summary>
+    public int Capacity = 9; public float ClingTime = 2.1f, Quiet = 1, SpeedMul = 1;
+    public bool Heavy(World w) => Weight >= Capacity * HeavyAt;
     public bool CanClimb => Weight < ClimbLimit;
     public bool Active => !Out && Captured <= 0;
 
@@ -121,7 +129,7 @@ public class Player
             }
             return;
         }
-        float load = Weight / (float)w.Capacity;
+        float load = Weight / (float)Capacity;
         var m = inp.Move; if (m.LengthSquared() > 1) m = Vector2.Normalize(m);
         // Sprinting costs breath; breath comes back on its own a moment after you ease off.
         if (Stamina >= .33f) Winded = false;
@@ -131,7 +139,7 @@ public class Player
         Sprinting = inp.Sprint && !Creeping && !Winded && m.LengthSquared() > .1f;
         if (Sprinting) { Stamina -= SprintDrain * dt; rest = StaminaDelay; if (Stamina <= 0) { Stamina = 0; Winded = true; Sprinting = false; } }
         else { rest -= dt; if (rest <= 0) Stamina = MathF.Min(1, Stamina + StaminaRefill * (Heavy(w) ? HeavyRefill : 1) * dt); } // a heavy load: you get your breath back half as fast
-        float speed = (Creeping ? 3f : Sprinting ? 9f : 6f) * w.SpeedMul * (Heavy(w) ? HeavySpeed : 1), hgt = Height;
+        float speed = (Creeping ? 3f : Sprinting ? 9f : 6f) * SpeedMul * (Heavy(w) ? HeavySpeed : 1), hgt = Height;
         var wish = new Vector3(m.X, 0, m.Y) * speed;
         float acc = 1 - MathF.Exp(-(Grounded ? 14 : 5) * dt);
         Vel.X += (wish.X - Vel.X) * acc; Vel.Z += (wish.Z - Vel.Z) * acc;
@@ -166,7 +174,7 @@ public class Player
         }
         if (Climbing)
         {
-            Vel.Y = 4.6f * (1 - .25f * load); Vel.X *= .8f; Vel.Z *= .8f; Static = MathF.Max(0, Static - dt / w.ClingTime * (Heavy(w) ? HeavyDrain : 1)); // weighed down, it burns twice as fast
+            Vel.Y = 4.6f * (1 - .25f * load); Vel.X *= .8f; Vel.Z *= .8f; Static = MathF.Max(0, Static - dt / ClingTime * (Heavy(w) ? HeavyDrain : 1)); // weighed down, it burns twice as fast
         }
         else
         {
@@ -194,7 +202,7 @@ public class Player
         }
         if (Grounded)
         {
-            if (air && fall < -6) { Squash = MathF.Min(.45f, -fall * .025f); w.Emit(Ev.Land, Pos, "", Id); if (!inp.Creep) w.Noise(Pos, (3 - fall * .35f) * w.Quiet); }
+            if (air && fall < -6) { Squash = MathF.Min(.45f, -fall * .025f); w.Emit(Ev.Land, Pos, "", Id); if (!inp.Creep) w.Noise(Pos, (3 - fall * .35f) * Quiet); }
             float ran = new Vector2(Pos.X - before.X, Pos.Z - before.Z).Length();
             StepDist += ran;
             // Scuffing along at a run builds up static, more so on a rug or carpet. Riding a vacuum doesn't count.
@@ -211,7 +219,7 @@ public class Player
                 else if (!Creeping)
                 {
                     w.Emit(Ev.Step, Pos, "", Id);
-                    w.Noise(Pos, (Sprinting ? 10 : 4.5f) * (soft ? .4f : 1) * (1 + load * .4f) * w.Quiet);
+                    w.Noise(Pos, (Sprinting ? 10 : 4.5f) * (soft ? .4f : 1) * (1 + load * .4f) * Quiet);
                 }
             }
         }
@@ -230,7 +238,7 @@ public class Player
         }
         if (inp.GrabPressed && Target != null)
         {
-            if (Weight + Target.Def.Weight > w.Capacity) w.Emit(Ev.Full, Pos, "Too heavy! Stash or toss something", Id);
+            if (Weight + Target.Def.Weight > Capacity) w.Emit(Ev.Full, Pos, "Too heavy! Stash or toss something", Id);
             else { Target.Holder = this; Target.Resting = false; Held.Add(Target); w.Emit(Ev.Grab, Pos, $"{Target.Def.Name}  ${Target.Value(w.Wanted)}", Id); Target = null; }
         }
         if (inp.TossPressed && Held.Count > 0)
@@ -315,14 +323,14 @@ public class Vacuum
         }
         if (seen != null)
         {
-            float bulk = 1 + seen.Weight * .05f, rate = (seen.Creeping ? .55f : 1.15f) * bulk * (1.6f - best / Range) * (1 + w.Night * .05f);
+            float bulk = 1 + seen.Weight * .05f, rate = (seen.Creeping ? .55f : 1.15f) * bulk * (1.6f - best / Range) * w.Sharp;
             Alert = MathF.Min(1, Alert + rate * dt); lastSeen = seen.Pos;
             if (Alert >= 1 && State != Mode.Chase) { State = Mode.Chase; prey = seen; repath = 0; w.Emit(Ev.Spotted, Pos, "!"); }
             if (State == Mode.Chase) { prey = seen; Timer = 3.5f; }
         }
         else Alert = MathF.Max(0, Alert - dt * (State == Mode.Chase ? .1f : .35f));
 
-        float speed = 3.6f + w.Night * .15f;
+        float speed = w.Pace(3.75f, .22f, 6f);
         switch (State)
         {
             case Mode.Patrol:
@@ -336,7 +344,7 @@ public class Vacuum
             case Mode.Search:
                 Timer -= dt; Yaw += dt * 2.4f; if (Timer <= 0) State = Mode.Patrol; break;
             case Mode.Chase:
-                speed = MathF.Min(8.1f, 6.6f + w.Night * .15f); Timer -= dt; repath -= dt;
+                speed = w.Pace(6.75f, .22f, 8.4f); Timer -= dt; repath -= dt;
                 if (repath <= 0) { repath = .3f; Go(w, lastSeen); }
                 if (Timer <= 0 || (prey != null && (!prey.Active || w.InVent(prey)))) { State = Mode.Search; Timer = 2.6f; Alert = 0; w.Emit(Ev.Lost, Pos, "?"); }
                 break;
@@ -496,14 +504,14 @@ public class Human
         if (seen != null && State != Mode.Swing)
         {
             float bulk = 1 + seen.Weight * .05f, perch = seen.Pos.Y > 2.5f ? 1.3f : 1;
-            float rate = (seen.Creeping ? .45f : 1f) * bulk * perch * (1.5f - best / Range) * (1 + w.Night * .04f) * Wary;
+            float rate = (seen.Creeping ? .45f : 1f) * bulk * perch * (1.5f - best / Range) * w.Sharp * Wary;
             Alert = MathF.Min(1, Alert + rate * dt); lastSeen = seen.Pos;
             if (Alert >= 1 && State != Mode.Chase) { State = Mode.Chase; prey = seen; repath = 0; w.Emit(Ev.Spotted, Pos, Guard ? "Hey! Stop right there!" : "Shoo! Shoo!"); }
             if (State == Mode.Chase) { prey = seen; Timer = 4; }
         }
         else if (State != Mode.Swing) Alert = MathF.Max(0, Alert - dt * (State == Mode.Chase ? .1f : .3f));
 
-        float speed = (Guard ? 3.4f : 3f) * (1 + (Wary - 1) * .35f);
+        float speed = (Guard ? 3.4f : 3f) * (1 + (Wary - 1) * .35f) * w.Pace(1, .025f, 1.3f);
         switch (State)
         {
             case Mode.Patrol:
@@ -595,7 +603,7 @@ public class Human
             case Mode.Search:
                 Timer -= dt; Yaw += dt * 1.9f * MathF.Sin(Timer * 1.7f); if (Timer <= 0) { State = Mode.Patrol; path.Clear(); at = 0; } break;
             case Mode.Chase:
-                speed = MathF.Min(7f, (Guard ? 5.6f : 5.2f) + w.Night * .1f); Timer -= dt; repath -= dt;
+                speed = w.Pace(Guard ? 5.7f : 5.3f, .17f, 7.6f); Timer -= dt; repath -= dt;
                 if (repath <= 0) { repath = .4f; Go(w, lastSeen); }
                 if (Timer <= 0 || prey == null || !Hunts(w, prey)) { State = Mode.Search; Timer = 3; Alert = 0; w.Emit(Ev.Lost, Pos, "?"); break; }
                 // Close enough and low enough to reach: wind up a swing.
@@ -956,7 +964,7 @@ public class Cat
                 if (openGoal == null) { State = Mode.Watch; Timer = 12; yowl = 0; return; }   // nowhere better: yowl from here
             }
         }
-        speed = MathF.Min(8.6f, 7.2f + w.Night * .15f); repath -= dt;
+        speed = w.Pace(7.35f, .16f, 8.7f); repath -= dt;
         if (openGoal is Vector3 og && Vector2.Distance(new(og.X, og.Z), new(Pos.X, Pos.Z)) < .5f) openGoal = null;
         if (repath <= 0) { repath = .35f; Go(w, openGoal ?? lastSeen); }
     }
@@ -985,7 +993,7 @@ public class Cat
         if (seen != null)
         {
             float moving = new Vector2(seen.Vel.X, seen.Vel.Z).Length() > 1 ? 1.25f : .8f; // cats spot movement
-            float rate = (seen.Creeping ? .45f : 1f) * moving * (1.5f - best / Range) * (1 + w.Night * .04f);
+            float rate = (seen.Creeping ? .45f : 1f) * moving * (1.5f - best / Range) * w.Sharp;
             Alert = MathF.Min(1, Alert + rate * dt); lastSeen = seen.Pos; prey = seen;
             if (State is Mode.Prowl or Mode.Sit or Mode.Search && Alert > .3f) { State = Mode.Stalk; repath = 0; w.Emit(Ev.Lost, Pos, "?"); }
             if (State == Mode.Stalk && (Alert >= 1 || (Alert > .7f && best < 5)))
@@ -1142,24 +1150,48 @@ public class World
     public bool Overdrive => Time < 60; public bool Won, Lost;
     /// <summary>The vent's location stays off the HUD until someone has walked into its room or spotted it.</summary>
     public bool VentFound; public string EndText = ""; public float LeaveHold;
-    public readonly int Capacity; public readonly float SpeedMul, Quiet, ClingTime;
 
     /// <summary>How much loot is put out: a solo share per player (so two players get twice a solo night's worth, four
     /// get four times), capped by how many display spots the level has.</summary>
     public static int LootFor(int night, int players) => (17 + night * 2) * Math.Clamp(players, 1, MaxPlayers);
     public const int MaxPlayers = 4;
+
+    // ---- The nightly ramp: every night is a notch harder than the last, with no ceiling until the caps below. ----
+    /// <summary>How far into the run tonight is: 0 on night 1, one more each night after. Every per-night ramp reads it.</summary>
+    public float Heat => Night - 1;
+    /// <summary>How much quicker the vacuums, people and cats notice a bunny than on night 1: +8% a night, up to 2.2x (night 16).</summary>
+    public float Sharp => MathF.Min(2.2f, 1 + .08f * Heat);
+    /// <summary>A pursuer's speed: its night-1 speed plus a little more each night, capped so a sprinting bunny (9) can always pull away.</summary>
+    public float Pace(float night1, float perNight, float cap) => MathF.Min(cap, night1 + perNight * Heat);
+    /// <summary>Vacuums on patrol: 2 on nights 1-2, one more every two nights, up to 6 from night 9 (the museum adds one).</summary>
+    public static int VacuumsFor(int night) => Math.Min(6, 2 + (night - 1) / 2);
+    /// <summary>Feather-duster drones: none on night 1, then 1, one more every two nights, up to 6 from night 11.</summary>
+    public static int DustersFor(int night) => night <= 1 ? 0 : Math.Min(6, 1 + (night - 1) / 2);
+    /// <summary>The share of tonight's loot you must stash: 28% on night 1, +4.5% a night, up to 72% (night 11).</summary>
+    public static float QuotaShare(int night) => MathF.Min(.72f, .28f + .045f * (night - 1));
+    /// <summary>A one-line rundown of a night's security, for the heist screen.</summary>
+    public static string Brief(int night, bool museum)
+    {
+        int v = VacuumsFor(night) + (museum ? 1 : 0), d = DustersFor(night); if (museum) d = Math.Max(d + 1, 3);
+        int sharp = (int)MathF.Round((MathF.Min(2.2f, 1 + .08f * (night - 1)) - 1) * 100);
+        string drones = d == 0 ? "no drones" : d == 1 ? "1 drone" : $"{d} drones";
+        return $"Security: {v} vacuums, {drones}{(sharp > 0 ? $", eyes {sharp}% sharper" : "")}. Stash {(int)MathF.Round(QuotaShare(night) * 100)}% of the loot.";
+    }
     /// <summary>Cats on the prowl: one on a solo night; in a party, one per two players (rounded down), so 2 or 3 get one and 4 get two.</summary>
     public static int CatsFor(int players) => players <= 1 ? 1 : Math.Clamp(players, 1, MaxPlayers) / 2;
     /// <summary>Display spots actually available (for the self-test).</summary>
     public int SpotCount => Level.Spots.Count;
 
-    public World(int seed, int night, int players, Upgrades up, bool museum = false)
+    /// <param name="up">Everyone's upgrades, unless <paramref name="kits"/> gives each player their own.</param>
+    /// <param name="kits">One set of upgrades per player (in player order): online, and in split-screen, each bunny buys its own.</param>
+    public World(int seed, int night, int players, Upgrades up, bool museum = false, IReadOnlyList<Upgrades>? kits = null)
     {
         Night = night; Rng = new Random(seed ^ 0x5bd1); Level = new Level(seed, night, museum);
-        ClingTime = 2.1f + .5f * up.Levels[0]; Capacity = 9 + 3 * up.Levels[1]; Quiet = 1 - .25f * up.Levels[2]; SpeedMul = 1 + .07f * up.Levels[3];
-        Lives = 3 + up.Levels[4] + (players - 1);
+        Upgrades Kit(int i) => kits != null && i < kits.Count ? kits[i] : up;
+        // The lives are shared: 3, one more for each extra player, and one for every level of Spare Lint anyone has bought.
+        Lives = 3 + (players - 1) + Enumerable.Range(0, players).Sum(i => Kit(i).Levels[4]);
         // Everyone starts out in the front garden and has to break in.
-        for (int i = 0; i < players; i++) Players.Add(new Player { Id = i, Pos = Level.Start + new Vector3(i * .9f - .4f, 0, 0), Facing = MathF.PI });
+        for (int i = 0; i < players; i++) { var p = new Player { Id = i, Pos = Level.Start + new Vector3(i * .9f - .4f, 0, 0), Facing = MathF.PI }; Kit(i).Apply(p); Players.Add(p); }
 
         // Better loot sits higher up.
         var spots = Level.Spots.OrderBy(s => s.Y + Rng.NextSingle() * 4).ToList();
@@ -1173,15 +1205,15 @@ public class World
         }
         Wanted = Loots[Rng.Next(Loots.Count / 2, Loots.Count)].Def;
         Total = Loots.Sum(l => l.Value(Wanted));
-        Quota = (int)(Total * MathF.Min(.62f, .24f + .04f * night)) / 5 * 5;
+        Quota = (int)(Total * QuotaShare(night)) / 5 * 5;
 
         // Roughly one vacuum per 20-25 cells of floor; their docks spread over different rooms.
         // The museum has tighter security: an extra vacuum and at least three dusters on patrol.
-        int vacs = (night >= 5 ? 4 : night >= 3 ? 3 : 2) + (Level.Museum ? 1 : 0);
+        int vacs = VacuumsFor(night) + (Level.Museum ? 1 : 0);
         var spread = Level.Rooms.Where(r => r != Level.VentRoom && r != Level.EntryRoom).OrderBy(_ => Rng.Next()).ToList(); if (spread.Count == 0) spread = Level.Rooms.ToList();
         for (int i = 0; i < vacs; i++) Vacuums.Add(new Vacuum { Pos = i == 0 ? Level.Dock : Level.NearestFree(Level.RandomPoint(Rng, spread[i % spread.Count])), Yaw = -MathF.PI / 2 });
         var rooms = Level.Rooms.OrderBy(_ => Rng.Next()).ToList();
-        int dusters = night >= 7 ? 4 : night >= 5 ? 3 : night >= 3 ? 2 : 0; if (Level.Museum) dusters = Math.Max(dusters + 1, 3);
+        int dusters = DustersFor(night); if (Level.Museum) dusters = Math.Max(dusters + 1, 3);
         for (int i = 0; i < dusters; i++)
         {
             var room = rooms[i % rooms.Count]; var p = room.Centre + new Vector3(0, 11, 0);

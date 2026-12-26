@@ -133,6 +133,27 @@ public static class SelfTest
         if (catGap < 6) catsOk = false; lootOk &= catsOk;
         Console.WriteLine($"Cats per party: {(catsOk ? "ok" : "FAILED")}, 1/1/1/2 cats for 1-4 players, a pair starting at least {catGap:0} apart");
         Console.WriteLine($"Loot: {(lootOk ? "ok" : "FAILED")}, {lootMin} pieces solo up to {lootMax} for four players (where a level runs out of display spots, at least {fill:P0} of four shares still fit), quota the same share for any party");
+        // The nightly ramp: each night has at least as much security as the last, sharper eyes and a bigger quota share,
+        // and the vacuums and drones actually turn up in the level.
+        bool rampOk = true; var ramp = new List<string>(); (int v, int d, float e, float q) last = (0, 0, 0, 0);
+        for (int night = 1; night <= 14; night++)
+        {
+            var rw = new World(7700 + night, night, 1, new Upgrades());
+            (int v, int d, float e, float q) now = (rw.Vacuums.Count, rw.Dusters.Count, rw.Sharp, rw.Quota / (float)rw.Total);
+            bool harder = now.v >= last.v && now.d >= last.d && now.e >= last.e && now.q >= last.q - .02f && (now.v > last.v || now.d > last.d || now.e > last.e || now.q > last.q + .01f);
+            if (now.v != World.VacuumsFor(night) || now.d != World.DustersFor(night) || !harder) rampOk = false;
+            ramp.Add($"{night}:{now.v}v{now.d}d"); last = now;
+        }
+        lootOk &= rampOk;
+        // Upgrades: each level costs 1x, 3x, then 6x the base, and in split-screen each bunny gets only its own.
+        var shop = new Upgrades(); var prices = new List<int>(); for (int lv = 0; lv < Upgrades.Max; lv++) { prices.Add(shop.Cost(0)); shop.Levels[0]++; }
+        var p1 = new Upgrades(); p1.Levels[1] = 3; var p2 = new Upgrades(); p2.Levels[3] = 2; p2.Levels[4] = 1;
+        var sw2 = new World(42, 2, 2, p1, false, new[] { p1, p2 });
+        bool shopOk = prices.SequenceEqual(new[] { 150, 450, 900 }) && sw2.Players[0].Capacity == 18 && sw2.Players[1].Capacity == 9
+            && sw2.Players[0].SpeedMul == 1 && sw2.Players[1].SpeedMul > 1.1f && sw2.Lives == 3 + 1 + 1;
+        lootOk &= shopOk;
+        Console.WriteLine($"Upgrades: {(shopOk ? "ok" : "FAILED")}, Static Charge costs {string.Join(" / ", prices.Select(p => $"${p}"))}; split-screen bunnies carry {sw2.Players[0].Capacity} and {sw2.Players[1].Capacity} with their own upgrades, {sw2.Lives} lives");
+        Console.WriteLine($"Nightly ramp: {(rampOk ? "ok" : "FAILED")}, every night harder than the last ({string.Join(" ", ramp)}), eyes x{new World(1, 14, 1, new Upgrades()).Sharp:0.00} by night 14");
         // Load rules: 75% of capacity slows you down, a load of 9+ stops climbing, however few items make it up.
         // Opera Glasses weigh 3, so three of them are a load of 9 in only three items.
         var glasses = Catalogue.All.First(d => d.Weight == 3);
@@ -323,7 +344,7 @@ public static class SelfTest
         float sweepMax = 0, tidyMax = 0;
         for (int i = 0; i < Math.Min(levels, 6); i++)
         {
-            var w = new World(2000 + i * 53, 1 + i, 1, new Upgrades(), i % 3 == 2); w.Vacuums.Clear(); w.Dusters.Clear(); var h = w.Humans[0];
+            var w = new World(2000 + i * 53, 1 + i, 1, new Upgrades(), i % 3 == 2); w.Vacuums.Clear(); w.Dusters.Clear(); w.Cats.Clear(); var h = w.Humans[0]; // no cat to spot the bunny waiting in the garden and call them away
             // Knock the loot nearest the far end off its shelf onto the floor of another room.
             var room = w.Level.Rooms.OrderBy(r => Vector3.Distance(r.Centre, h.Pos)).ElementAt(w.Level.Rooms.Count / 2);
             var stray = w.Loots.OrderBy(l => Vector3.Distance(l.Home, room.Centre)).First();
@@ -345,8 +366,8 @@ public static class SelfTest
             var calm = new World(3000 + i * 41, 1 + i, 1, new Upgrades(), i % 3 == 2); calm.Vacuums.Clear(); calm.Dusters.Clear();
             for (int f = 0; f < 60 * 60; f++) { calm.Update(new PlayerInput[1], 1 / 60f); calm.Events.Clear(); }
             falseAlarms += calm.Humans[0].Suspicion;
-            var w = new World(3000 + i * 41, 1 + i, 1, new Upgrades(), i % 3 == 2); w.Dusters.Clear(); var h = w.Humans[0]; var thief = w.Players[0];
-            // The bunny (still out in the garden, so nobody chases it) has three pieces from the room furthest from the guard.
+            var w = new World(3000 + i * 41, 1 + i, 1, new Upgrades(), i % 3 == 2); w.Dusters.Clear(); w.Cats.Clear(); var h = w.Humans[0]; var thief = w.Players[0];
+            // The bunny (still out in the garden, and with no cat about, so nobody chases it) has three pieces from the room furthest from the guard.
             var far = w.Level.Rooms.Where(r => w.Loots.Count(l => r.Contains(l.Home)) >= 3).OrderByDescending(r => Vector3.Distance(r.Centre, h.Pos)).First();
             foreach (var l in w.Loots.Where(l => far.Contains(l.Home)).Take(3)) { l.Holder = thief; l.Resting = false; thief.Held.Add(l); }
             float raised = -1;
@@ -669,10 +690,20 @@ public static class SelfTest
             if (fifth.Ended?.Contains("full") != true) Fail($"a fifth player got '{fifth.Ended}'");
             host.Lobby(); Thread.Sleep(150); foreach (var g in guests) g.Pump(stray);
             if (host.Guests != 3 || guests.Any(g => g.InLobby != 4)) Fail($"lobby shows {string.Join("/", guests.Select(g => g.InLobby))} with {host.Guests} guests");
+            // Everyone brings their own upgrades: the host has Extra Fluff 2, guest 1 Extra Fluff 1 and Tailwind 3, guest 2
+            // Spare Lint 2, guest 3 nothing.
             var up = new Upgrades(); up.Levels[1] = 2;
+            guests[0].SendKit(new[] { 0, 1, 0, 3, 0 }); guests[1].SendKit(new[] { 0, 0, 0, 0, 2 }); guests[2].SendKit(new int[5]);
+            Thread.Sleep(150); host.Lobby();
             var w = host.Begin(777, 3, false, up); Thread.Sleep(150);
             foreach (var g in guests) g.Pump(stray);
             if (guests.Any(g => g.World == null || g.World.Players.Count != 4)) Fail("guests didn't start the night");
+            else
+            {
+                var cap = w.Players.Select(p => p.Capacity).ToArray(); bool fast = w.Players[1].SpeedMul > 1.2f && w.Players[0].SpeedMul == 1 && w.Players[2].SpeedMul == 1;
+                if (!cap.SequenceEqual(new[] { 15, 12, 9, 9 }) || !fast || w.Lives != 3 + 3 + 2) Fail($"each player's own upgrades: carry {string.Join("/", cap)}, lives {w.Lives}");
+                if (guests.Any(g => !g.World!.Players.Select(p => p.Capacity).SequenceEqual(cap) || g.World.Lives != w.Lives)) Fail("a guest's copy has different upgrades");
+            }
             if (ok)
             {
                 var pending = new PlayerInput[4]; var events = guests.Select(_ => new List<Event>()).ToArray(); var start = w.Players.Select(p => p.Pos).ToArray();

@@ -17,7 +17,7 @@ namespace LintCondition;
 // nonce, so altered, replayed or reordered messages are rejected and the connection dropped.
 
 /// <summary>Messages, by their first byte.</summary>
-public enum Msg : byte { Lobby = 1, Start = 2, Snap = 3, Refuse = 4, Closed = 5, Input = 10, Bye = 11 }
+public enum Msg : byte { Lobby = 1, Start = 2, Snap = 3, Refuse = 4, Closed = 5, Input = 10, Bye = 11, Kit = 12 }
 
 /// <summary>An encrypted, authenticated connection, once the handshake is done. Reading and writing each run on their own
 /// thread; the game picks up messages from <see cref="Inbox"/> and posts with <see cref="Send"/>.</summary>
@@ -163,7 +163,7 @@ public sealed class SecureLink : IDisposable
 /// <summary>A hosted game: listens for players, checks their room name and password, and keeps the ones who got in.</summary>
 public sealed class NetHost : IDisposable
 {
-    public sealed class Peer { public SecureLink Link = null!; public int Id; }
+    public sealed class Peer { public SecureLink Link = null!; public int Id; public Upgrades Kit = new(); }
     public readonly string Room; public readonly int Port;
     readonly TcpListener listener; readonly byte[] salt, pwKey; readonly List<Peer> peers = new(); readonly Dictionary<string, (int n, DateTime t)> fails = new();
     /// <summary>Taking new players (in the lobby). Once a night starts, newcomers are turned away.</summary>
@@ -316,10 +316,21 @@ public static class Net
         foreach (var s in w.Level.Solids) { Mix(s.B.Min.X); Mix(s.B.Min.Z); Mix(s.B.Max.Y); }
         foreach (var l in w.Loots) { MixS(l.Def.Name); Mix(l.Home.X); Mix(l.Home.Y); Mix(l.Home.Z); }
         Mix(w.Vacuums.Count); Mix(w.Dusters.Count); Mix(w.Humans.Count); Mix(w.Cats.Count);
+        Mix(w.Lives); foreach (var p in w.Players) { Mix(p.Capacity); Mix(p.SpeedMul); Mix(p.Quiet); Mix(p.ClingTime); } // everyone's upgrades
         return h;
     }
-    public static byte[] Start(StartInfo s) => Pack(Msg.Start, w => { w.Write(s.Seed); w.Write(s.Night); w.Write((byte)s.Players); w.Write(s.Museum); w.Write((byte)s.You); foreach (var u in s.Up) w.Write((byte)u); w.Write(s.Print); });
-    public static StartInfo ReadStart(BinaryReader r) { var s = new StartInfo(r.ReadInt32(), r.ReadInt32(), r.ReadByte(), r.ReadBoolean(), r.ReadByte(), new int[5]); for (int i = 0; i < 5; i++) s.Up[i] = r.ReadByte(); return s with { Print = r.ReadUInt64() }; }
+    /// <summary>Up holds every player's upgrade levels, five per player in player order: each bunny has its own.</summary>
+    public static byte[] Start(StartInfo s) => Pack(Msg.Start, w => { w.Write(s.Seed); w.Write(s.Night); w.Write((byte)s.Players); w.Write(s.Museum); w.Write((byte)s.You); w.Write((byte)s.Up.Length); foreach (var u in s.Up) w.Write((byte)u); w.Write(s.Print); });
+    public static StartInfo ReadStart(BinaryReader r)
+    {
+        var s = new StartInfo(r.ReadInt32(), r.ReadInt32(), r.ReadByte(), r.ReadBoolean(), r.ReadByte(), Array.Empty<int>());
+        var up = new int[r.ReadByte()]; for (int i = 0; i < up.Length; i++) up[i] = r.ReadByte();
+        return s with { Up = up, Print = r.ReadUInt64() };
+    }
+    /// <summary>A guest's upgrade levels, sent to the host whenever they change, so the guest's bunny gets what they bought.</summary>
+    public static byte[] Kit(int[] levels) => Pack(Msg.Kit, w => { foreach (var l in levels.Take(5)) w.Write((byte)l); });
+    /// <summary>Split a Start message's levels into one set of upgrades per player.</summary>
+    public static List<Upgrades> Kits(int[] up, int players) => Enumerable.Range(0, players).Select(i => Upgrades.From(up.Skip(i * 5).Take(5))).ToList();
 
     public static byte[] Input(PlayerInput i) => Pack(Msg.Input, w =>
     {
@@ -474,18 +485,28 @@ public sealed class HostSession : IDisposable
             lobbyShown = ps.Count;
             for (int i = 0; i < ps.Count; i++) { ps[i].Id = i + 1; ps[i].Link.Send(LintCondition.Net.Lobby(ps.Count + 1, i + 1)); }
         }
-        foreach (var p in ps) while (p.Link.Inbox.TryDequeue(out var m)) if (m.Length > 0 && m[0] == (byte)Msg.Bye) p.Link.Close("Left");
+        foreach (var p in ps) while (p.Link.Inbox.TryDequeue(out var m)) Between(p, m);
+    }
+    /// <summary>A message from a guest outside a night: leaving, or their upgrades.</summary>
+    static void Between(NetHost.Peer p, byte[] m)
+    {
+        if (m.Length == 0) return;
+        if (m[0] == (byte)Msg.Bye) p.Link.Close("Left");
+        else if (m[0] == (byte)Msg.Kit && m.Length >= 6) p.Kit = Upgrades.From(m.Skip(1).Take(5).Select(b => (int)b));
     }
 
-    /// <summary>Start a night for everyone in the lobby. Newcomers are turned away until it's back to the lobby.</summary>
+    /// <summary>Start a night for everyone in the lobby, each with the upgrades they bought (the host's are
+    /// <paramref name="up"/>). Newcomers are turned away until it's back to the lobby.</summary>
     public World Begin(int seed, int night, bool museum, Upgrades up)
     {
         Net.Open = false;
         var ps = Net.Peers.Where(p => !p.Link.Closed).Take(NetHost.MaxGuests).ToList(); int n = ps.Count + 1;
+        foreach (var p in ps) while (p.Link.Inbox.TryDequeue(out var m)) Between(p, m); // the latest upgrades, from anyone still shopping
         seat.Clear(); for (int i = 0; i < ps.Count; i++) { ps[i].Id = i + 1; seat[ps[i]] = i + 1; }
-        World = new World(seed, night, n, up, museum); baseline = new(); outbox.Clear(); since = 1;
-        ulong print = LintCondition.Net.Fingerprint(World);
-        foreach (var p in ps) { while (p.Link.Inbox.TryDequeue(out _)) { } p.Link.Send(LintCondition.Net.Start(new(seed, night, n, museum, seat[p], up.Levels.ToArray(), print))); }
+        var kits = new List<Upgrades> { up }; kits.AddRange(ps.Select(p => p.Kit));
+        World = new World(seed, night, n, up, museum, kits); baseline = new(); outbox.Clear(); since = 1;
+        ulong print = LintCondition.Net.Fingerprint(World); var levels = kits.SelectMany(k => k.Levels).ToArray();
+        foreach (var p in ps) p.Link.Send(LintCondition.Net.Start(new(seed, night, n, museum, seat[p], levels, print)));
         return World;
     }
     /// <summary>Back to the lobby between nights (or after one), letting new players in again.</summary>
@@ -557,8 +578,8 @@ public sealed class ClientSession : IDisposable
                 {
                     case Msg.Lobby: InLobby = r.ReadByte(); You = r.ReadByte(); break;
                     case Msg.Start:
-                        var s = Net.ReadStart(r); var up = new Upgrades(); for (int i = 0; i < 5; i++) up.Levels[i] = Math.Clamp(s.Up[i], 0, Upgrades.Max);
-                        You = s.You; World = new World(s.Seed, s.Night, Math.Clamp(s.Players, 1, World.MaxPlayers), up, s.Museum); NewNight = true; held = default;
+                        var s = Net.ReadStart(r); int n = Math.Clamp(s.Players, 1, World.MaxPlayers); var kits = Net.Kits(s.Up, n);
+                        You = s.You; World = new World(s.Seed, s.Night, n, kits[0], s.Museum, kits); NewNight = true; held = default;
                         if (Net.Fingerprint(World) != s.Print) { World = null; NewNight = false; Ended = "Your game doesn't build the same house as the host's. Are you both on the same version?"; Link.Close(Ended); return; }
                         break;
                     case Msg.Snap: if (World != null) Net.ApplySnap(r, World, events); break;
@@ -577,4 +598,11 @@ public sealed class ClientSession : IDisposable
         since = 0; Link.Send(Net.Input(held)); held = default;
     }
     public void Dispose() { Link.Send(Net.Bye()); Thread.Sleep(30); Link.Close(); }
+    int[]? sentKit;
+    /// <summary>Tell the host this player's upgrade levels, if they've changed since last time.</summary>
+    public void SendKit(int[] levels)
+    {
+        if (sentKit != null && sentKit.SequenceEqual(levels)) return;
+        sentKit = levels.ToArray(); Link.Send(Net.Kit(sentKit));
+    }
 }
