@@ -719,6 +719,9 @@ public class Game
             eyes[0].Cam = new Camera3D(lv.Bin + new Vector3(7, 5, 10), lv.Bin + new Vector3(0, 1.5f, 1), Vector3.UnitY, 55, CameraProjection.Perspective); Snap(n + "e-trash-can");
         }
         players = 2; save.Night = 1; StartNight(9); for (int i = 0; i < 30; i++) { world.Update(new PlayerInput[2], 1 / 60f); Follow(0, .05f); Follow(1, .05f); } eyes[1].Yaw = 1; Follow(1, .05f); Snap("8-coop");
+        // A full online night: four bunnies, each in their own fur.
+        players = 4; StartNight(9); for (int i = 0; i < 20; i++) world.Update(new PlayerInput[4], 1 / 60f);
+        { var st = world.Level.Start; eyes[0].Cam = new Camera3D(st + new Vector3(.9f, 1.4f, -3.2f), st + new Vector3(.9f, .5f, 0), Vector3.UnitY, 55, CameraProjection.Perspective); Snap("8b-four-bunnies"); }
         // Museum night: the plaza, an overview, and a look round the galleries.
         players = 1; save.Night = 4; museum = true; StartNight(21); museum = false; p = world.Players[0];
         for (int i = 0; i < 30; i++) { world.Update(new PlayerInput[1], 1 / 60f); Follow(0, .05f); } Snap("10-museum-plaza");

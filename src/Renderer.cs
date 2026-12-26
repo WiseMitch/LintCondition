@@ -39,7 +39,7 @@ void main(){
     const int ShadowSize = 4096;
     readonly Shader shader; Material mat; readonly RenderTexture2D shadow;
     readonly Dictionary<string, int> loc = new();
-    readonly Mesh[] fluff = new Mesh[2]; readonly Mesh[] ear = new Mesh[2]; readonly Mesh ball, foot, vac, brush, duster, rotor, cone, glint; Mesh plume, baton, torch, catBody, catHead, catFace, catUpper, catLower, catTail;
+    readonly Mesh[] fluff = new Mesh[4]; readonly Mesh[] ear = new Mesh[4]; readonly Mesh ball, foot, vac, brush, duster, rotor, cone, glint; Mesh plume, baton, torch, catBody, catHead, catFace, catUpper, catLower, catTail;
     // People: [0] the maid, [1] the guard. Limbs hang from their hip or shoulder pivot so they can swing.
     readonly Mesh[] hips = new Mesh[2], chest = new Mesh[2], thigh = new Mesh[2], shin = new Mesh[2], shoe = new Mesh[2], upper = new Mesh[2], fore = new Mesh[2];
     readonly Dictionary<LootDef, Mesh> loot = new();
@@ -63,8 +63,9 @@ void main(){
         Rlgl.FramebufferAttach(shadow.Id, shadow.Depth.Id, FramebufferAttachType.Depth, FramebufferAttachTextureType.Texture2D, 0);
         Rlgl.DisableFramebuffer();
 
-        uint[] root = { 0xA79CC4FF, 0x86B3A6FF }, tip = { 0xDCD2F2FF, 0xCDEBDDFF };
-        for (int i = 0; i < 2; i++)
+        // One fur colour per seat: online nights have up to four bunnies.
+        uint[] root = { 0xA79CC4FF, 0x86B3A6FF, 0xC9A089FF, 0x8FA6C9FF }, tip = { 0xDCD2F2FF, 0xCDEBDDFF, 0xF2DCCBFF, 0xD2E0F4FF };
+        for (int i = 0; i < fluff.Length; i++)
         {
             fluff[i] = new MeshBuilder().Fluff(.42f, 260, root[i], tip[i], 7 + i).Build();
             ear[i] = new MeshBuilder().Add(new Prim(Shape.Sphere, new(0, .24f, 0), new(.17f, .6f, .13f), root[i])).Add(new Prim(Shape.Sphere, new(0, .25f, .035f), new(.09f, .42f, .08f), 0xF0A9B8FF)).Build();
@@ -467,11 +468,12 @@ void main(){
         float breathe = MathF.Sin(time * 3 + p.Id) * .02f, sq = p.Squash - breathe, low = p.Creeping && p.Grounded ? Player.CrouchH / Player.H : 1, grow = 1 + p.Weight * .012f;
         var root = Ry(p.Facing) * T(p.Pos);
         var body = S((1 + sq * .5f) * grow, (1 - sq) * low * grow, (1 + sq * .5f) * grow) * Rx(p.Climbing ? -.5f : run * .16f) * T(0, .46f * low * grow + hop, 0) * root;
-        Draw(fluff[p.Id], body);
+        int fur = (p.Id % fluff.Length + fluff.Length) % fluff.Length;
+        Draw(fluff[fur], body);
         float flop = Math.Clamp(-p.Vel.Y * .05f, -.5f, .7f) - run * .45f;
         for (int i = -1; i <= 1; i += 2)
         {
-            Draw(ear[p.Id], Rx(flop + MathF.Sin(p.Bob * 3.2f) * .12f * run) * Rz(-i * (.22f + (p.Creeping ? .5f : 0))) * T(i * .17f, .33f, -.04f) * body);
+            Draw(ear[fur], Rx(flop + MathF.Sin(p.Bob * 3.2f) * .12f * run) * Rz(-i * (.22f + (p.Creeping ? .5f : 0))) * T(i * .17f, .33f, -.04f) * body);
             float blink = (time * .37f + p.Id * .4f) % 1 < .035f ? .15f : 1;
             Draw(ball, S(.2f, .25f * blink, .1f) * T(i * .155f, .09f, .4f) * body, new Color(28, 22, 38, 255));
             if (blink == 1) Draw(ball, S(.075f, .08f, .05f) * T(i * .155f + .035f, .145f, .445f) * body);
