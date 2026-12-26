@@ -4,9 +4,23 @@ using Raylib_cs;
 using static Raylib_cs.Raylib;
 namespace LintCondition;
 
-public class SaveData { public int Night { get; set; } = 1; public int Cash { get; set; } public int BestNight { get; set; } = 1; public int Lifetime { get; set; } public Upgrades Up { get; set; } = new();
+/// <summary>One run's progress: the night you're on, your savings and the upgrades you've bought.</summary>
+public class RunData
+{
+    public int Night { get; set; } = 1; public int Cash { get; set; } public Upgrades Up { get; set; } = new();
     /// <summary>Player 2's own upgrades in split-screen (paid for from the same savings).</summary>
-    public Upgrades Up2 { get; set; } = new(); public float Sens { get; set; } = 1; public float Volume { get; set; } = .7f;
+    public Upgrades Up2 { get; set; } = new();
+    /// <summary>Mend anything missing or out of range (an old or hand-edited save).</summary>
+    public void Fix() { if (Up?.Levels is not { Length: 5 }) Up = new(); if (Up2?.Levels is not { Length: 5 }) Up2 = new(); Night = Math.Max(1, Night); Cash = Math.Max(0, Cash); }
+}
+
+/// <summary>The save file. Its own run (inherited) is the solo and split-screen one; online play keeps a separate run in
+/// <see cref="Online"/>, starting from night 1 with no savings or upgrades.</summary>
+public class SaveData : RunData
+{
+    public int BestNight { get; set; } = 1; public int Lifetime { get; set; }
+    public RunData Online { get; set; } = new();
+    public float Sens { get; set; } = 1; public float Volume { get; set; } = .7f;
     /// <summary>Last online room, host address and port typed in (never the password).</summary>
     public string NetRoom { get; set; } = ""; public string NetAddress { get; set; } = ""; public int NetPort { get; set; } = SecureLink.Port;
     /// <summary>The name other players see over this player's bunny online.</summary>
@@ -43,9 +57,7 @@ public class Game
         InitWindow(1280, 720, "Lint Condition"); SetWindowMinSize(960, 540); SetExitKey(KeyboardKey.Null); SetTargetFPS(120);
         savePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LintCondition", "save.json");
         try { if (File.Exists(savePath)) save = JsonSerializer.Deserialize<SaveData>(File.ReadAllText(savePath)) ?? new(); } catch { save = new(); }
-        if (save.Up?.Levels is not { Length: 5 }) save.Up = new();
-        if (save.Up2?.Levels is not { Length: 5 }) save.Up2 = new();
-        save.Night = Math.Max(1, save.Night);
+        save.Online ??= new(); save.Fix(); save.Online.Fix();
         gfx = new Renderer(); snd = new Audio { Volume = save.Volume };
         world = new World(11, 1, 1, new Upgrades()); gfx.SetLevel(world.Level);
     }
@@ -57,12 +69,14 @@ public class Game
     }
 
     /// <summary>The museum is played at the difficulty of the current night, but never easier than night 4.</summary>
-    int MuseumNight => Math.Max(save.Night, 4);
+    int MuseumNight => Math.Max(run.Night, 4);
+    /// <summary>The run being played: online games keep their own, apart from solo and split-screen.</summary>
+    RunData run => Online ? save.Online : save;
     void StartNight(int? seed = null)
     {
-        int s = seed ?? Random.Shared.Next(), night = museum ? MuseumNight : save.Night;
+        int s = seed ?? Random.Shared.Next(), night = museum ? MuseumNight : run.Night;
         // Hosting: everyone in the room comes along, each on their own computer. Otherwise one or two on this screen.
-        if (host != null) { world = host.Begin(s, night, museum, save.Up, save.NetName); players = world.Players.Count; local = new[] { 0 }; }
+        if (host != null) { world = host.Begin(s, night, museum, run.Up, save.NetName); players = world.Players.Count; local = new[] { 0 }; }
         else { world = new World(s, night, players, save.Up, museum, new[] { save.Up, save.Up2 }); local = players == 2 ? new[] { 0, 1 } : new[] { 0 }; }
         Begin();
     }
@@ -194,7 +208,7 @@ public class Game
         if (host != null && screen is not (Screen.Play or Screen.Pause)) host.Lobby();
         if (guest != null && screen is not (Screen.Play or Screen.Pause))
         {
-            guest.SendKit(save.Up.Levels, save.NetName); // the host fits this guest's bunny out with what they bought
+            guest.SendKit(run.Up.Levels, save.NetName); // the host fits this guest's bunny out with what they bought
             var evs = new List<Event>(); guest.Pump(evs);
             if (guest.Ended != null) { LeaveOnline(guest.Ended); return; }
             if (guest.NewNight && guest.World != null) { guest.NewNight = false; world = guest.World; players = world.Players.Count; local = new[] { guest.You }; museum = world.Level.Museum; Begin(); }
@@ -255,12 +269,12 @@ public class Game
         if (guest != null)
         {
             // A guest keeps the night's haul in their own savings too; the host decides what happens next.
-            earned = world.Won ? world.Banked : 0; if (world.Won) { save.Cash += earned; save.Lifetime += earned; }
+            earned = world.Won ? world.Banked : 0; if (world.Won) { run.Cash += earned; save.Lifetime += earned; }
             Save(); Go(Screen.Result); return;
         }
         host?.Reopen(); // friends can join between nights
-        if (world.Won) { earned = world.Banked; save.Cash += earned; save.Lifetime += earned; if (!museum) save.Night++; save.BestNight = Math.Max(save.BestNight, save.Night); }
-        else { earned = -(save.Cash / 4); save.Cash += earned; }
+        if (world.Won) { earned = world.Banked; run.Cash += earned; save.Lifetime += earned; if (!museum) run.Night++; if (!Online) save.BestNight = Math.Max(save.BestNight, save.Night); }
+        else { earned = -(run.Cash / 4); run.Cash += earned; }
         Save(); Go(Screen.Result);
     }
 
@@ -298,7 +312,7 @@ public class Game
                 int c = Menu(74 * s, 306 * s, $"Solo: night {save.Night}", $"Split-screen co-op: night {save.Night}", "Online co-op: up to 4 players", "How to play", save.Night > 1 || save.Cash > 0 ? "Start over from night 1" : "", "Quit");
                 if (c is 0 or 1) { players = c == 1 ? 2 : 1; ChooseHeist(Screen.Title); }
                 else if (c == 2) { netMsg = ""; Go(Screen.Online); }
-                else if (c == 3) Go(Screen.Help); else if (c == 4) { save = new SaveData { BestNight = save.BestNight, Lifetime = save.Lifetime, Sens = save.Sens, NetRoom = save.NetRoom, NetAddress = save.NetAddress, NetPort = save.NetPort }; Save(); } else if (c == 5) quit = true;
+                else if (c == 3) Go(Screen.Help); else if (c == 4) { save = new SaveData { BestNight = save.BestNight, Lifetime = save.Lifetime, Sens = save.Sens, NetRoom = save.NetRoom, NetAddress = save.NetAddress, NetPort = save.NetPort, NetName = save.NetName, Online = save.Online }; Save(); } // the online run carries on else if (c == 5) quit = true;
                 Text($"Cash ${save.Cash}   Furthest night {save.BestNight}   Lifetime haul ${save.Lifetime}", 74 * s, H - 50 * s, 20 * s, Dim); break;
             case Screen.Help: Help(W, H, s); break;
             case Screen.Pause:
@@ -320,7 +334,7 @@ public class Game
                     if (g == 0) OpenShop(Screen.Result); else if (g == 1) LeaveOnline(); break;
                 }
                 if (host != null) Text($"Room \"{host.Net.Room}\": {host.Players} of {World.MaxPlayers} players. Whoever's in when you start comes along", W / 2, 300 * s, 20 * s, Dim, .5f);
-                int q = Menu(W / 2 - 190 * s, 340 * s, "Visit the workshop", world.Won || museum ? $"On to night {save.Night}" : $"Retry night {save.Night}", host != null ? "Close the room" : "Title screen");
+                int q = Menu(W / 2 - 190 * s, 340 * s, "Visit the workshop", world.Won || museum ? $"On to night {run.Night}" : $"Retry night {run.Night}", host != null ? "Close the room" : "Title screen");
                 if (q == 0) OpenShop(Screen.Result); else if (q == 1) ChooseHeist(Screen.Result); else if (q == 2) ToTitle(); break;
             case Screen.Heist: Heist(W, H, s); break;
             case Screen.Shop: Shop(W, H, s); break;
@@ -383,24 +397,24 @@ public class Game
     void Shop(float W, float H, float s)
     {
         DrawRectangle(0, 0, (int)W, (int)H, Fade(Ink, .8f)); float x = W / 2 - 440 * s;
-        Text("WORKSHOP", x, 60 * s, 50 * s, Gold); Text($"${save.Cash}", x + 880 * s, 66 * s, 40 * s, Mint, 1);
+        Text("WORKSHOP", x, 60 * s, 50 * s, Gold); Text($"${run.Cash}", x + 880 * s, 66 * s, 40 * s, Mint, 1);
         // Upgrades belong to one bunny. Online, this computer's player buys their own; in split-screen, pick whose to buy.
         bool split = players == 2 && !Online; if (!split) shopFor = 0;
-        var up = shopFor == 1 ? save.Up2 : save.Up;
+        var up = shopFor == 1 ? run.Up2 : run.Up;
         string whose = Online ? "Your own upgrades: everyone online buys their own." : split ? $"Shopping for player {shopFor + 1}. Each bunny has its own upgrades." : "";
         Text(whose, x, 122 * s, 20 * s, Dim);
         var names = new string[7]; for (int i = 0; i < 5; i++) names[i] = Upgrades.Info[i].Name;
-        names[5] = guest != null ? "Back" : $"On to night {save.Night}"; names[6] = split ? $"Switch to player {2 - shopFor}" : "";
+        names[5] = guest != null ? "Back" : $"On to night {run.Night}"; names[6] = split ? $"Switch to player {2 - shopFor}" : "";
         int c = Menu(x, 160 * s, names);
         for (int i = 0; i < 5; i++)
         {
             float y = 163 * s + i * 48 * s; int lv = up.Levels[i]; bool max = lv >= Upgrades.Max;
             for (int j = 0; j < Upgrades.Max; j++) DrawRectangleRounded(new Rectangle(x + (330 + j * 28) * s, y + 3 * s, 20 * s, 14 * s), .5f, 4, menu == i ? (j < lv ? Ink : new Color(214, 160, 60, 255)) : j < lv ? Mint : new Color(80, 72, 104, 255));
-            Text(Upgrades.Info[i].Text, x + 450 * s, y, 20 * s, Dim); Text(max ? "MAX" : $"${up.Cost(i)}", x + 880 * s, y, 20 * s, max ? Mint : save.Cash >= up.Cost(i) ? Gold : Rose, 1);
+            Text(Upgrades.Info[i].Text, x + 450 * s, y, 20 * s, Dim); Text(max ? "MAX" : $"${up.Cost(i)}", x + 880 * s, y, 20 * s, max ? Mint : run.Cash >= up.Cost(i) ? Gold : Rose, 1);
         }
         if (c is >= 0 and < 5 && up.Levels[c] < Upgrades.Max)
         {
-            int cost = up.Cost(c); if (save.Cash >= cost) { save.Cash -= cost; up.Levels[c]++; Save(); snd.Play(Ev.Deposit); } else snd.Play(Ev.Full);
+            int cost = up.Cost(c); if (run.Cash >= cost) { run.Cash -= cost; up.Levels[c]++; Save(); snd.Play(Ev.Deposit); } else snd.Play(Ev.Full);
         }
         if (c == 6 || (split && IsKeyPressed(KeyboardKey.Tab))) shopFor = 1 - shopFor;
         if (c == 5 && guest == null) ChooseHeist(Screen.Shop);
@@ -411,13 +425,13 @@ public class Game
     void Heist(float W, float H, float s)
     {
         DrawRectangle(0, 0, (int)W, (int)H, Fade(Ink, .8f)); float x = W / 2 - 300 * s;
-        Text($"NIGHT {save.Night}", x, 90 * s, 50 * s, Gold);
+        Text($"NIGHT {run.Night}", x, 90 * s, 50 * s, Gold);
         string who = host != null ? $"Online, {host.Players} of {World.MaxPlayers} players" : players == 2 ? "Split-screen co-op" : "Solo";
         Text($"{who}. Where to tonight?", x, 155 * s, 20 * s, Dim);
         int c = Menu(x, 210 * s, "The house", $"The museum (night {MuseumNight} difficulty)", "Back");
         string hint = menu == 0 ? "A family home: rooms full of antiques, a maid, robot vacuums and the cat." : menu == 1 ? "Exhibit halls with priceless pieces on plinths, and a night guard with a baton." : "";
         Text(hint, x, 370 * s, 20 * s, Paper);
-        if (menu is 0 or 1) Text(World.Brief(menu == 1 ? MuseumNight : save.Night, menu == 1), x, 400 * s, 20 * s, Dim);
+        if (menu is 0 or 1) Text(World.Brief(menu == 1 ? MuseumNight : run.Night, menu == 1), x, 400 * s, 20 * s, Dim);
         if (c == 0 || c == 1) { museum = c == 1; netMsg = ""; StartNight(); }
         else if (c == 2 || IsKeyPressed(KeyboardKey.Escape)) { var back = heistBack; Go(back); if (back == Screen.Result) menu = 1; }
     }
@@ -429,8 +443,13 @@ public class Game
         Text("ONLINE CO-OP", x, 60 * s, 50 * s, Gold);
         Text("Up to 4 players, each on their own computer. One of you hosts: their PC runs the game.", x, 130 * s, 20 * s, Paper);
         Text("Everyone needs the room name and password. The link is encrypted end to end.", x, 158 * s, 20 * s, Dim);
-        int c = Menu(x, 220 * s, "Host a game", "Join a game", "Back");
-        if (netMsg != "") Text(netMsg, x, 390 * s, 20 * s, Rose);
+        // Online is its own run, apart from solo: hosting picks up from its night, and everyone spends their online savings.
+        var on = save.Online; bool fresh = on.Night == 1 && on.Cash == 0 && on.Up.Levels.All(l => l == 0) && on.Up2.Levels.All(l => l == 0);
+        Text($"Your online run: night {on.Night}, ${on.Cash} saved. It's kept apart from your solo run.", x, 186 * s, 20 * s, Mint);
+        int c = Menu(x, 230 * s, "Host a game", "Join a game", fresh ? "" : "Start the online run over from night 1", "Back");
+        if (netMsg != "") Text(netMsg, x, 440 * s, 20 * s, Rose);
+        if (c == 2) { save.Online = new(); Save(); netMsg = ""; menu = 0; return; }
+        if (c == 3) c = 2;
         if (c == 0) { hostForm[0] = hostForm[0] == "" ? save.NetRoom : hostForm[0]; hostForm[2] = save.NetPort.ToString(); hostForm[3] = hostForm[3] == "" ? save.NetName : hostForm[3]; netMsg = ""; Go(Screen.HostForm); }
         else if (c == 1) { joinForm[0] = joinForm[0] == "" ? save.NetAddress : joinForm[0]; joinForm[1] = joinForm[1] == "" ? save.NetRoom : joinForm[1]; joinForm[3] = joinForm[3] == "" ? save.NetName : joinForm[3]; netMsg = ""; Go(Screen.JoinForm); }
         else if (c == 2 || IsKeyPressed(KeyboardKey.Escape)) Go(Screen.Title);
@@ -501,7 +520,7 @@ public class Game
         if (pub == null && host.Net.Forwarding.Contains("by hand")) Text($"(Forward TCP port {host.Net.Port} to {ips.FirstOrDefault() ?? "this PC"} in your router's settings, then use its public address.)", x, 174 * s, 20 * s, Dim);
         Text($"Same house or network: join at {(ips.Count > 0 ? string.Join(" or ", ips.Take(2).Select(i => port(i))) : "this PC's address")}", x, 202 * s, 20 * s, Paper);
         Text($"Join link: {link}   (send the password separately)", x, 236 * s, 20 * s, Mint);
-        int c = Menu(x, 290 * s, $"Start night {save.Night}", "Copy the join link", "Close the room");
+        int c = Menu(x, 290 * s, $"Start night {run.Night}", "Copy the join link", "Close the room");
         if (netMsg != "") Text(netMsg, x, 500 * s, 20 * s, Mint);
         if (c == 0) { netMsg = ""; ChooseHeist(Screen.Lobby); }
         else if (c == 1) { SetClipboardText(link); netMsg = pub != null ? "Join link copied (with your internet address). Tell friends the password another way." : "Join link copied (same-network address). Tell friends the password another way."; }
@@ -683,7 +702,7 @@ public class Game
         void Snap(string n) { for (int i = 0; i < 2; i++) { BeginDrawing(); DrawAll(); EndDrawing(); } var im = LoadImageFromScreen(); ExportImage(im, Path.Combine(dir, n + ".png")); UnloadImage(im); }
         TitleCam(); time = 1; Snap("1-title"); Go(Screen.Help); Snap("2-help"); Go(Screen.Shop); Snap("3-shop"); players = 2; shopFor = 1; save.Up2.Levels[3] = 1; Snap("3b-shop-player-2"); players = 1; shopFor = 0; ChooseHeist(Screen.Title); Snap("3a-heist");
         // The online screens: the choice, both forms, and a lobby (hosted on this PC only).
-        Go(Screen.Online); Snap("3b-online");
+        save.Online.Night = 3; save.Online.Cash = 610; Go(Screen.Online); Snap("3b-online");
         hostForm[0] = "Attic Heist"; hostForm[1] = "dusty-bunny-42"; hostForm[2] = "27015"; hostForm[3] = "Biscuit"; Go(Screen.HostForm); Snap("3c-host");
         joinForm[0] = "192.168.1.20"; joinForm[1] = "Attic Heist"; joinForm[2] = "dusty-bunny-42"; joinForm[3] = "Pip"; Go(Screen.JoinForm); menu = 2; Snap("3d-join");
         host = new HostSession("Attic Heist", "dusty-bunny-42", 0, loopbackOnly: true); Go(Screen.Lobby); Snap("3e-lobby"); LeaveOnline(); Go(Screen.Title);

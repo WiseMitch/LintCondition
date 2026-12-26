@@ -151,6 +151,15 @@ public static class SelfTest
         var sw2 = new World(42, 2, 2, p1, false, new[] { p1, p2 });
         bool shopOk = prices.SequenceEqual(new[] { 150, 450, 900 }) && sw2.Players[0].Capacity == 18 && sw2.Players[1].Capacity == 9
             && sw2.Players[0].SpeedMul == 1 && sw2.Players[1].SpeedMul > 1.1f && sw2.Lives == 3 + 1 + 1;
+        // Save files: an old one (from before the online run existed) loads as the solo run with a fresh online run, and the
+        // two runs come back from disk apart.
+        var old = System.Text.Json.JsonSerializer.Deserialize<SaveData>("{\"Night\":6,\"Cash\":900,\"BestNight\":7,\"Up\":{\"Levels\":[1,0,2,0,1]}}")!;
+        old.Online ??= new(); old.Fix(); old.Online.Fix();
+        var both = new SaveData { Night = 4, Cash = 300 }; both.Online.Night = 2; both.Online.Cash = 75; both.Online.Up.Levels[3] = 1;
+        var back = System.Text.Json.JsonSerializer.Deserialize<SaveData>(System.Text.Json.JsonSerializer.Serialize(both))!;
+        bool saveOk = old.Night == 6 && old.Cash == 900 && old.Up.Levels[2] == 2 && old.Online.Night == 1 && old.Online.Cash == 0 && old.Up2.Levels.Length == 5
+            && back.Night == 4 && back.Cash == 300 && back.Up.Levels[3] == 0 && back.Online.Night == 2 && back.Online.Cash == 75 && back.Online.Up.Levels[3] == 1;
+        shopOk &= saveOk; if (!saveOk) Console.WriteLine("  save: the solo and online runs didn't load back apart (or an old save didn't load)");
         lootOk &= shopOk;
         Console.WriteLine($"Upgrades: {(shopOk ? "ok" : "FAILED")}, Static Charge costs {string.Join(" / ", prices.Select(p => $"${p}"))}; split-screen bunnies carry {sw2.Players[0].Capacity} and {sw2.Players[1].Capacity} with their own upgrades, {sw2.Lives} lives");
         Console.WriteLine($"Nightly ramp: {(rampOk ? "ok" : "FAILED")}, every night harder than the last ({string.Join(" ", ramp)}), eyes x{new World(1, 14, 1, new Upgrades()).Sharp:0.00} by night 14");
