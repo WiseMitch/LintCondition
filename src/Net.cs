@@ -306,7 +306,7 @@ public static class Net
     public static byte[] Lobby(int players, int you) => Pack(Msg.Lobby, w => { w.Write((byte)players); w.Write((byte)you); });
     /// <summary>A night to start. <see cref="Print"/> is a fingerprint of the house and loot it builds, so a guest on a different
     /// version of the game finds out straight away instead of playing in a different house.</summary>
-    public record struct StartInfo(int Seed, int Night, int Players, bool Museum, int You, int[] Up, ulong Print = 0, string[]? Names = null);
+    public record struct StartInfo(int Seed, int Night, int Players, Site Site, int You, int[] Up, ulong Print = 0, string[]? Names = null);
     public const int NameMax = 16;
     /// <summary>A player name made safe to show: printable characters only, trimmed, at most <see cref="NameMax"/> long.</summary>
     public static string CleanName(string? s)
@@ -327,11 +327,11 @@ public static class Net
         return h;
     }
     /// <summary>Up holds every player's upgrade levels, five per player in player order: each bunny has its own.</summary>
-    public static byte[] Start(StartInfo s) => Pack(Msg.Start, w => { w.Write(s.Seed); w.Write(s.Night); w.Write((byte)s.Players); w.Write(s.Museum); w.Write((byte)s.You); w.Write((byte)s.Up.Length); foreach (var u in s.Up) w.Write((byte)u); w.Write(s.Print);
+    public static byte[] Start(StartInfo s) => Pack(Msg.Start, w => { w.Write(s.Seed); w.Write(s.Night); w.Write((byte)s.Players); w.Write((byte)s.Site); w.Write((byte)s.You); w.Write((byte)s.Up.Length); foreach (var u in s.Up) w.Write((byte)u); w.Write(s.Print);
         var names = s.Names ?? Array.Empty<string>(); w.Write((byte)names.Length); foreach (var n in names) w.Write(CleanName(n)); });
     public static StartInfo ReadStart(BinaryReader r)
     {
-        var s = new StartInfo(r.ReadInt32(), r.ReadInt32(), r.ReadByte(), r.ReadBoolean(), r.ReadByte(), Array.Empty<int>());
+        var s = new StartInfo(r.ReadInt32(), r.ReadInt32(), r.ReadByte(), (Site)Math.Min(r.ReadByte(), (byte)Site.Workshop), r.ReadByte(), Array.Empty<int>());
         var up = new int[r.ReadByte()]; for (int i = 0; i < up.Length; i++) up[i] = r.ReadByte();
         s = s with { Up = up, Print = r.ReadUInt64() };
         var names = new string[r.ReadByte()]; for (int i = 0; i < names.Length; i++) names[i] = CleanName(r.ReadString());
@@ -512,18 +512,18 @@ public sealed class HostSession : IDisposable
 
     /// <summary>Start a night for everyone in the lobby, each with the upgrades they bought (the host's are
     /// <paramref name="up"/>). Newcomers are turned away until it's back to the lobby.</summary>
-    public World Begin(int seed, int night, bool museum, Upgrades up, string name = "")
+    public World Begin(int seed, int night, Site site, Upgrades up, string name = "")
     {
         Net.Open = false;
         var ps = Net.Peers.Where(p => !p.Link.Closed).Take(NetHost.MaxGuests).ToList(); int n = ps.Count + 1;
         foreach (var p in ps) while (p.Link.Inbox.TryDequeue(out var m)) Between(p, m); // the latest upgrades, from anyone still shopping
         seat.Clear(); for (int i = 0; i < ps.Count; i++) { ps[i].Id = i + 1; seat[ps[i]] = i + 1; }
         var kits = new List<Upgrades> { up }; kits.AddRange(ps.Select(p => p.Kit));
-        World = new World(seed, night, n, up, museum, kits); baseline = new(); outbox.Clear(); since = 1;
+        World = new World(seed, night, n, up, site, kits); baseline = new(); outbox.Clear(); since = 1;
         var names = new List<string> { LintCondition.Net.CleanName(name) }; names.AddRange(ps.Select(p => p.Name));
         for (int i = 0; i < n; i++) World.Players[i].Name = names[i];
         ulong print = LintCondition.Net.Fingerprint(World); var levels = kits.SelectMany(k => k.Levels).ToArray();
-        foreach (var p in ps) p.Link.Send(LintCondition.Net.Start(new(seed, night, n, museum, seat[p], levels, print, names.ToArray())));
+        foreach (var p in ps) p.Link.Send(LintCondition.Net.Start(new(seed, night, n, site, seat[p], levels, print, names.ToArray())));
         return World;
     }
     /// <summary>Back to the lobby between nights (or after one), letting new players in again.</summary>
@@ -596,7 +596,7 @@ public sealed class ClientSession : IDisposable
                     case Msg.Lobby: InLobby = r.ReadByte(); You = r.ReadByte(); break;
                     case Msg.Start:
                         var s = Net.ReadStart(r); int n = Math.Clamp(s.Players, 1, World.MaxPlayers); var kits = Net.Kits(s.Up, n);
-                        You = s.You; World = new World(s.Seed, s.Night, n, kits[0], s.Museum, kits); NewNight = true; held = default;
+                        You = s.You; World = new World(s.Seed, s.Night, n, kits[0], s.Site, kits); NewNight = true; held = default;
                         for (int i = 0; i < n && s.Names != null && i < s.Names.Length; i++) World.Players[i].Name = s.Names[i];
                         if (Net.Fingerprint(World) != s.Print) { World = null; NewNight = false; Ended = "Your game doesn't build the same house as the host's. Are you both on the same version?"; Link.Close(Ended); return; }
                         break;

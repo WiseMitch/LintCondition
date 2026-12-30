@@ -34,12 +34,12 @@ public class Game
     /// <summary>The workshop: where Back goes online, and whose upgrades are on show in split-screen (0 or 1).</summary>
     Screen shopBack = Screen.Result; int shopFor;
     void OpenShop(Screen from) { shopBack = from; Go(Screen.Shop); }
-    void ChooseHeist(Screen from) { heistBack = from; Go(Screen.Heist); menu = museum ? 1 : 0; }
+    void ChooseHeist(Screen from) { heistBack = from; Go(Screen.Heist); menu = (int)site; }
     class Eye { public float Yaw = -MathF.PI / 2, Pitch = .38f, Dist = 6.5f; public Vector3 Look; public string Toast = "", Room = ""; public float ToastT; public Camera3D Cam; }
 
     static readonly Color Ink = new(24, 20, 36, 255), Paper = new(246, 236, 214, 255), Gold = new(255, 200, 92, 255), Mint = new(143, 240, 192, 255), Rose = new(255, 108, 104, 255), Dim = new(178, 170, 196, 255);
     readonly Renderer gfx; readonly Audio snd; readonly string savePath; SaveData save = new();
-    Screen screen = Screen.Title; World world; readonly Eye[] eyes = { new(), new(), new(), new() }; int players = 1, menu; float time, acc, shake; bool quit, museum; int earned;
+    Screen screen = Screen.Title; World world; readonly Eye[] eyes = { new(), new(), new(), new() }; int players = 1, menu; float time, acc, shake; bool quit; Site site; int earned;
     /// <summary>The players this computer controls and shows: one, both halves of split-screen, or online just its own bunny.</summary>
     int[] local = { 0 };
     // Online play: hosting, or a guest in someone else's game (never both), plus a join in progress and the last problem.
@@ -70,14 +70,17 @@ public class Game
 
     /// <summary>The museum is played at the difficulty of the current night, but never easier than night 4.</summary>
     int MuseumNight => Math.Max(run.Night, 4);
+    /// <summary>Santa's workshop: never easier than night 3.</summary>
+    int WorkshopNight => Math.Max(run.Night, 3);
+    int NightAt(Site where) => where switch { Site.Museum => MuseumNight, Site.Workshop => WorkshopNight, _ => run.Night };
     /// <summary>The run being played: online games keep their own, apart from solo and split-screen.</summary>
     RunData run => Online ? save.Online : save;
     void StartNight(int? seed = null)
     {
-        int s = seed ?? Random.Shared.Next(), night = museum ? MuseumNight : run.Night;
+        int s = seed ?? Random.Shared.Next(), night = NightAt(site);
         // Hosting: everyone in the room comes along, each on their own computer. Otherwise one or two on this screen.
-        if (host != null) { world = host.Begin(s, night, museum, run.Up, save.NetName); players = world.Players.Count; local = new[] { 0 }; }
-        else { world = new World(s, night, players, save.Up, museum, new[] { save.Up, save.Up2 }); local = players == 2 ? new[] { 0, 1 } : new[] { 0 }; }
+        if (host != null) { world = host.Begin(s, night, site, run.Up, save.NetName); players = world.Players.Count; local = new[] { 0 }; }
+        else { world = new World(s, night, players, save.Up, site, new[] { save.Up, save.Up2 }); local = players == 2 ? new[] { 0, 1 } : new[] { 0 }; }
         Begin();
     }
     /// <summary>Into a night that's been set up (here, or by the host for a guest).</summary>
@@ -85,7 +88,12 @@ public class Game
     {
         gfx.SetLevel(world.Level); acc = 0; earned = 0; Array.Clear(pending);
         foreach (var e in eyes) { e.Yaw = 0; e.Pitch = -.15f; e.Look = world.Level.Start; e.ToastT = 0; e.Room = ""; }
-        string head = world.Level.Museum ? $"THE MUSEUM (night {world.Night} difficulty). Priceless exhibits, tighter security. Stash ${world.Quota}" : $"Night {world.Night}: stash ${world.Quota}";
+        string head = world.Level.Site switch
+        {
+            Site.Museum => $"THE MUSEUM (night {world.Night} difficulty). Priceless exhibits, tighter security. Stash ${world.Quota}",
+            Site.Workshop => $"SANTA'S WORKSHOP (night {world.Night} difficulty). Toys, trinkets and a head elf on patrol. Stash ${world.Quota}",
+            _ => $"Night {world.Night}: stash ${world.Quota}",
+        };
         foreach (var e in eyes) Toast(e, $"{head}. Break in: {world.Level.BreakInHint}", 8);
         var mine = local.ToHashSet(); snd.Ears = p => mine.Contains(p.Id);
         Go(Screen.Play);
@@ -211,7 +219,7 @@ public class Game
             guest.SendKit(run.Up.Levels, save.NetName); // the host fits this guest's bunny out with what they bought
             var evs = new List<Event>(); guest.Pump(evs);
             if (guest.Ended != null) { LeaveOnline(guest.Ended); return; }
-            if (guest.NewNight && guest.World != null) { guest.NewNight = false; world = guest.World; players = world.Players.Count; local = new[] { guest.You }; museum = world.Level.Museum; Begin(); }
+            if (guest.NewNight && guest.World != null) { guest.NewNight = false; world = guest.World; players = world.Players.Count; local = new[] { guest.You }; site = world.Level.Site; Begin(); }
         }
     }
 
@@ -273,7 +281,7 @@ public class Game
             Save(); Go(Screen.Result); return;
         }
         host?.Reopen(); // friends can join between nights
-        if (world.Won) { earned = world.Banked; run.Cash += earned; save.Lifetime += earned; if (!museum) run.Night++; if (!Online) save.BestNight = Math.Max(save.BestNight, save.Night); }
+        if (world.Won) { earned = world.Banked; run.Cash += earned; save.Lifetime += earned; if (site == Site.House) run.Night++; if (!Online) save.BestNight = Math.Max(save.BestNight, save.Night); }
         else { earned = -(run.Cash / 4); run.Cash += earned; }
         Save(); Go(Screen.Result);
     }
@@ -335,7 +343,7 @@ public class Game
                     if (g == 0) OpenShop(Screen.Result); else if (g == 1) LeaveOnline(); break;
                 }
                 if (host != null) Text($"Room \"{host.Net.Room}\": {host.Players} of {World.MaxPlayers} players. Whoever's in when you start comes along", W / 2, 300 * s, 20 * s, Dim, .5f);
-                int q = Menu(W / 2 - 190 * s, 340 * s, "Visit the workshop", world.Won || museum ? $"On to night {run.Night}" : $"Retry night {run.Night}", host != null ? "Close the room" : "Title screen");
+                int q = Menu(W / 2 - 190 * s, 340 * s, "Visit the workshop", world.Won || site != Site.House ? $"On to night {run.Night}" : $"Retry night {run.Night}", host != null ? "Close the room" : "Title screen");
                 if (q == 0) OpenShop(Screen.Result); else if (q == 1) ChooseHeist(Screen.Result); else if (q == 2) ToTitle(); break;
             case Screen.Heist: Heist(W, H, s); break;
             case Screen.Shop: Shop(W, H, s); break;
@@ -381,12 +389,12 @@ public class Game
             "Hold jump on walls to climb on static. It won't refill: sprint on the floor to charge it (rugs best).",
             "The robot vacuum sees what its light touches and hears footsteps, thuds and piano keys.",
             "It can't climb or touch you on the vent. Jump onto the red button on its back to reboot it.",
-            "Toss loot to distract. A vacuum that hoovers up loot jams until the maid or guard fixes it.",
+            "Toss loot to distract. A vacuum that hoovers up loot jams until the maid (guard, elf) fixes it.",
             "Each night adds vacuums, flying dusters (from night 2) and sharper eyes. Creep or drop to shake a duster.",
             "A maid sweeps every room, spots you up high and puts strays back where they belong.",
             "Only she or the guard calls the vacuums: every third empty display spot sends them hunting.",
             "The cat prowls house and garden, pounces, climbs after you, and its meow calls the maid.",
-            "Museum heist (pick it after choosing the night): pricier exhibits, more security, and a guard with a baton.",
+            "After the night, pick the house, the museum (a guard with a baton) or Santa's workshop (a head elf).",
             "Any hit but a vacuum's makes you drop everything. Hit again with nothing: a life, and out to the trash can." };
         for (int i = 0; i < t.Length; i++) { DrawCircle((int)(x + 6 * s), (int)(120 * s + i * 24 * s), 4 * s, Mint); Text(t[i], x + 24 * s, 110 * s + i * 24 * s, 20 * s, Paper); }
         string[,] k = { { "", "Player 1", "Player 2", "Gamepad" }, { "Move", "WASD", "Arrow keys", "Left stick" }, { "Look", "Mouse", ", and .", "Right stick" }, { "Jump / climb", "Space", "Right Shift", "A" }, { "Grab / leave", "E or left click", "Enter", "X" }, { "Toss", "Q or right click", "Backspace", "Y or RB" }, { "Sprint", "Left Shift", "Right Ctrl", "LB or RT" }, { "Creep / crouch", "Left Ctrl or C", "/", "B or LT" } };
@@ -429,12 +437,12 @@ public class Game
         Text($"NIGHT {run.Night}", x, 90 * s, 50 * s, Gold);
         string who = host != null ? $"Online, {host.Players} of {World.MaxPlayers} players" : players == 2 ? "Split-screen co-op" : "Solo";
         Text($"{who}. Where to tonight?", x, 155 * s, 20 * s, Dim);
-        int c = Menu(x, 210 * s, "The house", $"The museum (night {MuseumNight} difficulty)", "Back");
-        string hint = menu == 0 ? "A family home: rooms full of antiques, a maid, robot vacuums and the cat." : menu == 1 ? "Exhibit halls with priceless pieces on plinths, and a night guard with a baton." : "";
-        Text(hint, x, 370 * s, 20 * s, Paper);
-        if (menu is 0 or 1) Text(World.Brief(menu == 1 ? MuseumNight : run.Night, menu == 1), x, 400 * s, 20 * s, Dim);
-        if (c == 0 || c == 1) { museum = c == 1; netMsg = ""; StartNight(); }
-        else if (c == 2 || IsKeyPressed(KeyboardKey.Escape)) { var back = heistBack; Go(back); if (back == Screen.Result) menu = 1; }
+        int c = Menu(x, 210 * s, "The house", $"The museum (night {MuseumNight} difficulty)", $"Santa's workshop (night {WorkshopNight} difficulty)", "Back");
+        string hint = menu switch { 0 => "A family home: rooms full of antiques, a maid, robot vacuums and the cat.", 1 => "Exhibit halls with priceless pieces on plinths, and a night guard with a baton.", 2 => "Toy benches, presents and the big tree, a head elf, extra dusters and a snowy yard.", _ => "" };
+        Text(hint, x, 420 * s, 20 * s, Paper);
+        if (menu is >= 0 and <= 2) Text(World.Brief(NightAt((Site)menu), (Site)menu), x, 450 * s, 20 * s, Dim);
+        if (c is >= 0 and <= 2) { site = (Site)c; netMsg = ""; StartNight(); }
+        else if (c == 3 || IsKeyPressed(KeyboardKey.Escape)) { var back = heistBack; Go(back); if (back == Screen.Result) menu = 1; }
     }
 
     // ---- online ----------------------------------------------------------------------------
@@ -675,7 +683,7 @@ public class Game
         // How much the person on duty has noticed is gone.
         foreach (var h in world.Humans) if (h.Suspicion > 0)
         {
-            string cap = h.Guard ? "Guard" : "Maid";
+            string cap = h.Guard ? "Guard" : h.Elf ? "Head elf" : "Maid";
             Text(h.Alarms > 0 ? $"{cap}: {h.Alarms}x ALARM, {h.Suspicion}/{h.NextAlarm} missing" : $"{cap}: suspicious ({h.Suspicion}/{h.NextAlarm} missing)", rx, H - (world.VentFound || !world.Level.Inside(p.Pos) ? 100 : 128) * s, 20 * s, h.Alarms > 0 ? Rose : Gold, 1);
         }
 
@@ -713,7 +721,7 @@ public class Game
             save.NetName = "Pip"; guest = new ClientSession(SecureLink.Connect("127.0.0.1", other.Net.Port, "Den", "fluffy-paws-9"), "127.0.0.1");
             for (int i = 0; i < 100 && other.Guests < 1; i++) Thread.Sleep(20);
             other.Lobby(); Go(Screen.Lobby); for (int i = 0; i < 10; i++) { Thread.Sleep(10); NetIdle(); } Snap("3f-guest-lobby");
-            var hw = other.Begin(9, 3, false, new Upgrades(), "Biscuit"); var hp = new PlayerInput[World.MaxPlayers];
+            var hw = other.Begin(9, 3, Site.House, new Upgrades(), "Biscuit"); var hp = new PlayerInput[World.MaxPlayers];
             for (int i = 0; i < 20 && screen != Screen.Play; i++) { Thread.Sleep(20); NetIdle(); }
             for (int f = 0; f < 90; f++)
             {
@@ -789,7 +797,7 @@ public class Game
         players = 4; StartNight(9); for (int i = 0; i < 20; i++) world.Update(new PlayerInput[4], 1 / 60f);
         { var st = world.Level.Start; eyes[0].Cam = new Camera3D(st + new Vector3(.9f, 1.4f, -3.2f), st + new Vector3(.9f, .5f, 0), Vector3.UnitY, 55, CameraProjection.Perspective); Snap("8b-four-bunnies"); }
         // Museum night: the plaza, an overview, and a look round the galleries.
-        players = 1; save.Night = 4; museum = true; StartNight(21); museum = false; p = world.Players[0];
+        players = 1; save.Night = 4; site = Site.Museum; StartNight(21); site = Site.House; p = world.Players[0];
         for (int i = 0; i < 30; i++) { world.Update(new PlayerInput[1], 1 / 60f); Follow(0, .05f); } Snap("10-museum-plaza");
         eyes[0].Cam = new Camera3D(new(world.Level.W / 2, 40, world.Level.D + 16), new(world.Level.W / 2, 0, world.Level.D / 2 - 4), Vector3.UnitY, 50, CameraProjection.Perspective); Snap("11-museum-overview"); Grounds("11");
         var hall = world.Level.EntryRoom; Put(new Vector3(world.Level.DoorX, .1f, hall.Z1 - 3), 0, .05f); Snap("12-museum-hall");
@@ -807,6 +815,17 @@ public class Game
         Person(world.Humans[0], "14-guard");
         players = 1; save.Night = 4; StartNight(5); p = world.Players[0]; Person(world.Humans[0], "15-maid");
         Kit(world.Cats[0], "17-cat");
+        // Santa's workshop: the snowy front yard, an overview, the tree, a look in every room, and the head elf.
+        players = 1; save.Night = 3; site = Site.Workshop; StartNight(31); site = Site.House; p = world.Players[0];
+        for (int i = 0; i < 30; i++) { world.Update(new PlayerInput[1], 1 / 60f); Follow(0, .05f); } Snap("20-workshop-yard");
+        eyes[0].Cam = new Camera3D(new(world.Level.W / 2, 40, world.Level.D + 16), new(world.Level.W / 2, 0, world.Level.D / 2 - 4), Vector3.UnitY, 50, CameraProjection.Perspective); Snap("21-workshop-overview"); Grounds("21");
+        { var dx = world.Level.DoorX; var hd = world.Level.HouseD; eyes[0].Cam = new Camera3D(new(dx + 6, 6, hd + 16), new(dx, 6, hd), Vector3.UnitY, 55, CameraProjection.Perspective); Snap("21b-workshop-front"); }
+        foreach (var (rm, n) in world.Level.Rooms.Select((r, n) => (r, n)))
+        {
+            eyes[0].Cam = new Camera3D(new(rm.X0 + 1.2f, 12, rm.Z1 - 1.2f), new(rm.X1 - 2, 2.5f, rm.Z0 + 2), Vector3.UnitY, 62, CameraProjection.Perspective);
+            Snap($"22-workshop-room{n}-{new string(rm.Name.Where(char.IsLetter).ToArray())}");
+        }
+        Person(world.Humans[0], "23-head-elf");
         // The cat close up at bunny height: strolling, sat, stalking and mid-pounce.
         void Kit(Cat c, string name)
         {
@@ -832,7 +851,7 @@ public class Game
             h.Carrying = null; l.Carrier = null; h.Gait = 0; h.Speed = 0; h.State = Human.Mode.Stoop; h.Bend = 1; Snap($"{name}-stoop"); h.Bend = 0;
             h.Yaw = face; h.Gait = 0; h.Speed = 0; h.Phase = 0; h.State = Human.Mode.Pause;
         }
-        world.Banked = 300; world.Won = true; world.EndText = "Clean getaway"; players = 1; museum = false; Finish(); TitleCam(); Snap("9-result");
+        world.Banked = 300; world.Won = true; world.EndText = "Clean getaway"; players = 1; site = Site.House; Finish(); TitleCam(); Snap("9-result");
         CloseAudioDevice(); CloseWindow();
     }
 }

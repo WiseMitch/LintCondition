@@ -40,8 +40,8 @@ void main(){
     readonly Shader shader; Material mat; readonly RenderTexture2D shadow;
     readonly Dictionary<string, int> loc = new();
     readonly Mesh[] fluff = new Mesh[4]; readonly Mesh[] ear = new Mesh[4]; readonly Mesh ball, foot, vac, brush, duster, rotor, cone, glint; Mesh plume, baton, torch, catBody, catHead, catFace, catUpper, catLower, catTail;
-    // People: [0] the maid, [1] the guard. Limbs hang from their hip or shoulder pivot so they can swing.
-    readonly Mesh[] hips = new Mesh[2], chest = new Mesh[2], thigh = new Mesh[2], shin = new Mesh[2], shoe = new Mesh[2], upper = new Mesh[2], fore = new Mesh[2];
+    // People: [0] the maid, [1] the guard, [2] the head elf. Limbs hang from their hip or shoulder pivot so they can swing.
+    readonly Mesh[] hips = new Mesh[3], chest = new Mesh[3], thigh = new Mesh[3], shin = new Mesh[3], shoe = new Mesh[3], upper = new Mesh[3], fore = new Mesh[3];
     readonly Dictionary<LootDef, Mesh> loot = new();
     Mesh room, glass; bool hasRoom; Matrix4x4 lightVP;
     static readonly Vector3 Moon = Vector3.Normalize(new(.42f, -1f, .3f));
@@ -90,7 +90,7 @@ void main(){
         rotor = new MeshBuilder().Add(new Prim(Shape.Box, default, new(2.2f, .05f, .2f), 0xE8D8B0FF)).Add(new Prim(Shape.Box, default, new(.2f, .05f, 2.2f), 0xE8D8B0FF)).Build();
         cone = One(new Prim(Shape.Cylinder, new(0, -.5f, 0), new(1.5f, 1, 1.5f), 0xFFFFFFFF, true, taper: .02f));
         glint = new MeshBuilder().Add(new Prim(Shape.Box, default, new(.03f, .5f, .03f), 0xFFFFFFFF, true)).Add(new Prim(Shape.Box, default, new(.34f, .03f, .03f), 0xFFFFFFFF, true)).Build();
-        foreach (var d in Catalogue.All.Concat(Catalogue.Museum).Concat(Catalogue.Vault)) loot[d] = new MeshBuilder().Add(d.Look).Build();
+        foreach (var d in Catalogue.All.Concat(Catalogue.Museum).Concat(Catalogue.Vault).Concat(Catalogue.Workshop)) loot[d] = new MeshBuilder().Add(d.Look).Build();
         BuildPeople();
         BuildCat();
     }
@@ -212,6 +212,39 @@ void main(){
         shoe[1] = new MeshBuilder().Add(new[] { Bx(0, -.15f, .24f, .64f, .34f, 1.1f, Dark), Sp(0, -.05f, 0, .5f, .34f, .5f, Navy) }).Build();
         upper[1] = new MeshBuilder().Add(new[] { Sp(0, 0, 0, .68f, .68f, .68f, Shirt), Cy(0, -.75f, 0, .64f, 1.5f, Shirt, .94f) }).Build();
         fore[1] = new MeshBuilder().Add(new[] { Sp(0, 0, 0, .6f, .6f, .6f, Shirt), Cy(0, -.65f, 0, .58f, 1.3f, Shirt, .88f), Sp(0, -1.55f, .05f, .48f, .52f, .42f, Skin2) }).Build();
+        // Santa's head elf: green tunic with a gold-buckled belt, striped stockings, curly-toed shoes, pointed ears and a tall
+        // red hat with a pom-pom.
+        const uint Tunic = 0x2E7A46FF, Tunic2 = 0x23603AFF, Red = 0xC8303AFF, White = 0xF4F0E8FF, ESkin = 0xF0C0A0FF;
+        hips[2] = new MeshBuilder().Add(new[]
+        {
+            Cy(0, 4.75f, 0, 2.5f, 1.5f, Tunic, .72f), Bx(0, 5.5f, 0, 2.05f, .3f, 1.55f, 0x2A1E16FF), Bx(0, 5.5f, .78f, .5f, .4f, .06f, Gold),
+            Bx(-.85f, 4.05f, .55f, .45f, .4f, .12f, Tunic2), Bx(.85f, 4.05f, .55f, .45f, .4f, .12f, Tunic2), // the jagged hem
+        }).Build();
+        chest[2] = new MeshBuilder().Add(new[]
+        {
+            Cy(0, 6.95f, 0, 1.9f, 2.3f, Tunic, .86f, 1.4f), new(Shape.Torus, new(0, 8.1f, 0), new(1.35f, .3f, 1.1f), White),
+            Sp(0, 7.3f, .74f, .22f, .22f, .12f, Gold), Sp(0, 6.6f, .76f, .22f, .22f, .12f, Gold),
+            Cy(0, 8.25f, 0, .58f, .45f, ESkin),
+            Sp(0, 9.05f, 0, 1.36f, 1.42f, 1.36f, ESkin),
+            new(Shape.Box, new(-.78f, 9.25f, -.05f), new(.14f, .5f, .3f), ESkin, rot: new(0, 0, 35)), new(Shape.Box, new(.78f, 9.25f, -.05f), new(.14f, .5f, .3f), ESkin, rot: new(0, 0, -35)),
+            Sp(-.25f, 9.12f, .62f, .14f, .17f, .08f, 0x241A1AFF), Sp(.25f, 9.12f, .62f, .14f, .17f, .08f, 0x241A1AFF),
+            Sp(-.42f, 8.84f, .56f, .22f, .14f, .08f, 0xF09A90FF), Sp(.42f, 8.84f, .56f, .22f, .14f, .08f, 0xF09A90FF), Sp(0, 8.95f, .7f, .2f, .18f, .16f, 0xE8A888FF),
+            Cy(0, 9.7f, 0, 1.5f, .3f, White), Cy(0, 10.5f, -.1f, 1.3f, 1.4f, Red, .45f), Cy(0, 11.35f, -.35f, .58f, .7f, Red, .3f),
+            Sp(0, 11.78f, -.5f, .44f, .44f, .44f, White),
+        }).Build();
+        // Striped stockings: red and white rings round each leg.
+        var legT = new List<Prim> { Cy(0, -1.05f, 0, .5f, 2.1f, White, .88f) };
+        var legS = new List<Prim> { Sp(0, 0, 0, .46f, .46f, .46f, White), Cy(0, -1.05f, 0, .44f, 2.1f, White, .74f) };
+        for (int r = 0; r < 4; r++) { legT.Add(Cy(0, -.25f - r * .52f, 0, .53f - r * .012f, .24f, Red)); legS.Add(Cy(0, -.25f - r * .5f, 0, .47f - r * .03f, .24f, Red)); }
+        thigh[2] = new MeshBuilder().Add(legT.ToArray()).Build();
+        shin[2] = new MeshBuilder().Add(legS.ToArray()).Build();
+        shoe[2] = new MeshBuilder().Add(new[]
+        {
+            Bx(0, -.15f, .22f, .56f, .3f, 1f, Tunic2), Sp(0, -.06f, 0, .4f, .3f, .4f, White),
+            new(Shape.Cylinder, new(0, .02f, .8f), new(.3f, .5f, .3f), Tunic2, taper: .2f, rot: new(-55, 0, 0)), Sp(0, .2f, 1.0f, .16f, .16f, .16f, Gold),
+        }).Build();
+        upper[2] = new MeshBuilder().Add(new[] { Sp(0, 0, 0, .66f, .66f, .66f, Tunic), Cy(0, -.75f, 0, .62f, 1.5f, Tunic, .92f) }).Build();
+        fore[2] = new MeshBuilder().Add(new[] { Sp(0, 0, 0, .56f, .56f, .56f, Tunic), Cy(0, -.18f, 0, .58f, .36f, Tunic), Cy(0, -.38f, 0, .66f, .16f, White), Cy(0, -.95f, 0, .42f, 1.1f, ESkin, .85f), Sp(0, -1.55f, .05f, .46f, .5f, .4f, ESkin) }).Build();
         // Tools, all held with the grip at the origin and pointing along +y.
         plume = new MeshBuilder().Fluff(.62f, 180, 0xC8C0D0FF, 0xFFF8F0FF, 11).Build();
         baton = new MeshBuilder().Add(new[] { Cy(0, .9f, 0, .26f, 2.6f, Dark), Cy(0, -.3f, 0, .3f, .4f, 0x303238FF), Bx(.25f, .5f, 0, .5f, .14f, .14f, Dark) }).Build();
@@ -366,7 +399,7 @@ void main(){
     /// Everything scales with Gait, so starting, stopping and turning on the spot blend in and out.</summary>
     void Person(Human h, float time)
     {
-        int k = h.Guard ? 1 : 0; float g = h.Gait, A = h.Amp * g, ph = h.Phase;
+        int k = h.Guard ? 1 : h.Elf ? 2 : 0; float g = h.Gait, A = h.Amp * g, ph = h.Phase;
         static float Smooth(float a, float b, float x) { x = Math.Clamp((x - a) / (b - a), 0, 1); return x * x * (3 - 2 * x); }
         static float Mix(float a, float b, float t) => a + (b - a) * t;
 

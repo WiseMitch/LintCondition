@@ -464,6 +464,8 @@ public class Human
     /// <summary>Eased poses: bending to pick up, and reaching out to put back (with how high the shelf is, 0 to 1).</summary>
     public float Bend, Reaching, ReachHigh;
     public Mode State; public Vector3 Pos; public float Yaw, Alert, Timer, Swing, Cool; public bool Guard;
+    /// <summary>Santa's head elf (the workshop): does the maid's rounds with the maid's feather duster, in an elf's outfit.</summary>
+    public bool Elf;
     /// <summary>Animation state, all eased so the body never snaps: walking speed, how much of a stride is in the legs (0 standing,
     /// 1 full stride), stride phase (one step per half turn), turn rate, how busy the maid's dusting arm is, and the follow-through
     /// after a swing (1 at the moment of the hit, fading to 0).</summary>
@@ -476,7 +478,7 @@ public class Human
     /// <summary>The guard's torch: held low in the left hand, pointed ahead and down.</summary>
     public Vector3 Torch => Pos + new Vector3(0, 5.4f, 0) + Fwd * 2.6f + new Vector3(Fwd.Z, 0, -Fwd.X) * .98f;
     public Vector3 TorchDir => Vector3.Normalize(Fwd + new Vector3(0, -.42f, 0));
-    public string Name => Guard ? "guard" : "maid";
+    public string Name => Guard ? "guard" : Elf ? "head elf" : "maid";
 
     public void Hear(World w, Vector3 p)
     {
@@ -509,7 +511,7 @@ public class Human
             float bulk = 1 + seen.Weight * .05f, perch = seen.Pos.Y > 2.5f ? 1.3f : 1;
             float rate = (seen.Creeping ? .45f : 1f) * bulk * perch * (1.5f - best / Range) * w.Sharp * Wary;
             Alert = MathF.Min(1, Alert + rate * dt); lastSeen = seen.Pos;
-            if (Alert >= 1 && State != Mode.Chase) { State = Mode.Chase; prey = seen; repath = 0; w.Emit(Ev.Spotted, Pos, Guard ? "Hey! Stop right there!" : "Shoo! Shoo!"); }
+            if (Alert >= 1 && State != Mode.Chase) { State = Mode.Chase; prey = seen; repath = 0; w.Emit(Ev.Spotted, Pos, Guard ? "Hey! Stop right there!" : Elf ? "Naughty list! Naughty list!" : "Shoo! Shoo!"); }
             if (State == Mode.Chase) { prey = seen; Timer = 4; }
         }
         else if (State != Mode.Swing) Alert = MathF.Max(0, Alert - dt * (State == Mode.Chase ? .1f : .3f));
@@ -728,7 +730,7 @@ public class Human
         {
             foreach (var v in w.Vacuums) v.Hear(w, spot);
             string again = Alarms > 1 ? " again" : "";
-            w.Emit(Ev.Alarm, spot, Guard ? $"The guard raised the alarm{again}! The vacuums are on the hunt" : $"The maid sent the vacuums to search{again}!");
+            w.Emit(Ev.Alarm, spot, Guard ? $"The guard raised the alarm{again}! The vacuums are on the hunt" : $"The {Name} sent the vacuums to search{again}!");
         }
     }
     bool searchLong;
@@ -767,7 +769,7 @@ public class Human
             var to = p.Pos - Pos; var flat = new Vector3(to.X, 0, to.Z); float d = flat.Length();
             if (d > Reach + .5f || p.Pos.Y > 6.5f || (d > 1 && Vector3.Dot(flat / d, Fwd) < .25f)) continue;
             var k = d > .01f ? flat / d : Fwd;
-            w.Hit(p, k * 12 + new Vector3(0, 7, 0), Guard ? "the guard" : "the maid", Ev.Peck, 16);
+            w.Hit(p, k * 12 + new Vector3(0, 7, 0), "the " + Name, Ev.Peck, 16);
         }
         Alert = 0;
     }
@@ -795,6 +797,8 @@ public class Cat
     Mode after;
     readonly Dictionary<int, float> visited = new(); List<(string Name, float X0, float Z0, float X1, float Z1)>? zones;
     public int ZonesVisited => visited.Count; public int ZoneCount => zones?.Count ?? 0;
+    /// <summary>Where it hasn't been yet tonight (for the self-test).</summary>
+    public IEnumerable<string> Unvisited => zones == null ? Enumerable.Empty<string>() : zones.Where((z, i) => !visited.ContainsKey(i)).Select(z => $"{z.Name} ({z.X0:0},{z.Z0:0})-({z.X1:0},{z.Z1:0})");
     /// <summary>How many times it has gone between the house and the garden, and how often it has leapt onto furniture.</summary>
     public int Crossings, Climbs; bool wasInside, started;
     public const float Range = 16, R = .9f, Height = 2.1f, ReachUp = 4.2f, LeapUp = 6.5f, PounceRange = 4.4f;
@@ -822,10 +826,13 @@ public class Cat
     {
         if (Up) { Down(w, Mode.Prowl); return; }
         zones ??= w.Level.CatZones();
+        // How far it is on foot: a room seen from the garden (or the garden from a room) is the walk round via the flap.
+        var flap = new Vector3(w.Level.BackX, 0, -.5f); bool inside = w.Level.Inside(Pos);
+        float Walk(Vector3 c) => w.Level.Inside(c) == inside ? Vector3.Distance(c, Pos) : Vector3.Distance(Pos, flap) + Vector3.Distance(flap, c);
         var order = Enumerable.Range(0, zones.Count).OrderBy(i =>
         {
             var z = zones[i]; var c = new Vector3((z.X0 + z.X1) / 2, 0, (z.Z0 + z.Z1) / 2);
-            return (visited.TryGetValue(i, out var t) ? t : -1000) + Vector3.Distance(c, Pos) * .4f + w.Rng.NextSingle() * 8;
+            return (visited.TryGetValue(i, out var t) ? t : -1000) + Walk(c) * .4f + w.Rng.NextSingle() * 8;
         }).ToList();
         foreach (int i in order)
         {
@@ -1173,9 +1180,18 @@ public class World
     /// <summary>The share of tonight's loot you must stash: 28% on night 1, +4.5% a night, up to 72% (night 11).</summary>
     public static float QuotaShare(int night) => MathF.Min(.72f, .28f + .045f * (night - 1));
     /// <summary>A one-line rundown of a night's security, for the heist screen.</summary>
-    public static string Brief(int night, bool museum)
+    public static string Brief(int night, bool museum) => Brief(night, museum ? Site.Museum : Site.House);
+    /// <summary>Extra security on top of a house night's: the museum has one more vacuum and at least three dusters, Santa's
+    /// workshop at least two dusters (the elves keep a few flying).</summary>
+    public static (int vacuums, int dusters) Security(int night, Site site) => site switch
     {
-        int v = VacuumsFor(night) + (museum ? 1 : 0), d = DustersFor(night); if (museum) d = Math.Max(d + 1, 3);
+        Site.Museum => (VacuumsFor(night) + 1, Math.Max(DustersFor(night) + 1, 3)),
+        Site.Workshop => (VacuumsFor(night), Math.Max(DustersFor(night) + 1, 2)),
+        _ => (VacuumsFor(night), DustersFor(night)),
+    };
+    public static string Brief(int night, Site site)
+    {
+        var (v, d) = Security(night, site);
         int sharp = (int)MathF.Round((MathF.Min(2.2f, 1 + .08f * (night - 1)) - 1) * 100);
         string drones = d == 0 ? "no drones" : d == 1 ? "1 drone" : $"{d} drones";
         return $"Security: {v} vacuums, {drones}{(sharp > 0 ? $", eyes {sharp}% sharper" : "")}. Stash {(int)MathF.Round(QuotaShare(night) * 100)}% of the loot.";
@@ -1188,8 +1204,10 @@ public class World
     /// <param name="up">Everyone's upgrades, unless <paramref name="kits"/> gives each player their own.</param>
     /// <param name="kits">One set of upgrades per player (in player order): online, and in split-screen, each bunny buys its own.</param>
     public World(int seed, int night, int players, Upgrades up, bool museum = false, IReadOnlyList<Upgrades>? kits = null)
+        : this(seed, night, players, up, museum ? Site.Museum : Site.House, kits) { }
+    public World(int seed, int night, int players, Upgrades up, Site site, IReadOnlyList<Upgrades>? kits = null)
     {
-        Night = night; Rng = new Random(seed ^ 0x5bd1); Level = new Level(seed, night, museum);
+        Night = night; Rng = new Random(seed ^ 0x5bd1); Level = new Level(seed, night, site);
         Upgrades Kit(int i) => kits != null && i < kits.Count ? kits[i] : up;
         // The lives are shared: 3, one more for each extra player, and one for every level of Spare Lint anyone has bought.
         Lives = 3 + (players - 1) + Enumerable.Range(0, players).Sum(i => Kit(i).Levels[4]);
@@ -1213,7 +1231,7 @@ public class World
             if (vault != null && vault.Contains(spots[k]) && spots.Any(s => !vault.Contains(s))) continue;
             spots.RemoveAt(k);
         }
-        var cat = Level.Museum ? Catalogue.Museum : Catalogue.All;
+        var cat = Level.Site switch { Site.Museum => Catalogue.Museum, Site.Workshop => Catalogue.Workshop, _ => Catalogue.All };
         for (int i = 0; i < spots.Count; i++)
         {
             int t = Math.Clamp((int)((i + .5f) / spots.Count * cat.Length + Rng.NextSingle() * 3 - 1.5f), 0, cat.Length - 1);
@@ -1226,11 +1244,11 @@ public class World
 
         // Roughly one vacuum per 20-25 cells of floor; their docks spread over different rooms.
         // The museum has tighter security: an extra vacuum and at least three dusters on patrol.
-        int vacs = VacuumsFor(night) + (Level.Museum ? 1 : 0);
+        var (vacs, dusters) = Security(night, Level.Site);
         var spread = Level.Rooms.Where(r => r != Level.VentRoom && r != Level.EntryRoom).OrderBy(_ => Rng.Next()).ToList(); if (spread.Count == 0) spread = Level.Rooms.ToList();
         for (int i = 0; i < vacs; i++) Vacuums.Add(new Vacuum { Pos = i == 0 ? Level.Dock : Level.NearestFree(Level.RandomPoint(Rng, spread[i % spread.Count])), Yaw = -MathF.PI / 2 });
         var rooms = Level.Rooms.OrderBy(_ => Rng.Next()).ToList();
-        int dusters = DustersFor(night); if (Level.Museum) dusters = Math.Max(dusters + 1, 3);
+
         for (int i = 0; i < dusters; i++)
         {
             var room = rooms[i % rooms.Count]; var p = room.Centre + new Vector3(0, 11, 0);
@@ -1239,7 +1257,7 @@ public class World
         // One person on night duty, starting in the room furthest from the way in.
         var post = Level.Rooms.OrderByDescending(r => Vector3.Distance(r.Centre, Level.Start)).First();
         var at = Level.NearestFree(post.Centre, true);
-        Humans.Add(new Human { Pos = at, Guard = Level.Museum, Yaw = Rng.NextSingle() * 6.28f, State = Human.Mode.Pause, Timer = 3 });
+        Humans.Add(new Human { Pos = at, Guard = Level.Museum, Elf = Level.Workshop, Yaw = Rng.NextSingle() * 6.28f, State = Human.Mode.Pause, Timer = 3 });
         // And the cats (one solo, one per two players in a party), each starting indoors or out (well away from the
         // bunnies and from each other), wherever it happened to be napping. With two, one starts in and one out.
         var zones = Level.CatZones(); bool indoors = Rng.Next(2) == 0; var taken = new HashSet<int>(); int coat0 = -1;
@@ -1411,6 +1429,22 @@ public static class Catalogue
         new() { Name = "Ruby Brooch", Value = 118, Weight = 2, Look = new[] { T(0,.08f,0,.6f,.12f,Gold), S(0,.16f,0,.36f,0xE02A48FF,.6f,true), S(.22f,.12f,.2f,.1f,0xF4F0E8FF), S(-.22f,.12f,.2f,.1f,0xF4F0E8FF) } },
         new() { Name = "Gold Death Mask", Value = 150, Weight = 4, Look = new[] { S(0,.5f,0,.8f,Gold,1.3f), B(0,.6f,.32f,.5f,.08f,.06f,0x2E4E8AFF), B(0,.32f,.34f,.24f,.06f,.06f,0x8A5A20FF), S(-.18f,.66f,.3f,.12f,0x2A2A2AFF), S(.18f,.66f,.3f,.12f,0x2A2A2AFF) } },
         new() { Name = "Little Crown", Value = 190, Weight = 4, Fragile = true, Look = new[] { C(0,.2f,0,.8f,.4f,Gold), T(0,.04f,0,.8f,.1f,0xC89830FF), S(0,.46f,.38f,.16f,0xE02A48FF,1,true), S(.38f,.46f,0,.16f,0x3A7AE0FF,1,true), S(-.38f,.46f,0,.16f,0x3AB06AFF,1,true), S(0,.5f,-.38f,.14f,0xF4F0E8FF) } },
+    };
+
+    /// <summary>Santa's workshop: toys and Christmas trinkets, worth a bit more than a house's. Sorted from cheapest to priciest.</summary>
+    public static readonly LootDef[] Workshop =
+    {
+        new() { Name = "Candy Cane", Value = 14, Weight = 1, Look = new[] { C(0,.28f,0,.16f,.56f,0xF4F0E8FF), T(.13f,.58f,0,.28f,.08f,0xD8303AFF,90), C(0,.2f,0,.17f,.07f,0xD8303AFF), C(0,.38f,0,.17f,.07f,0xD8303AFF) } },
+        new() { Name = "Jingle Bell", Value = 20, Weight = 1, Look = new[] { S(0,.26f,0,.48f,Gold), B(0,.12f,0,.36f,.03f,.06f,0x8A6A20FF), T(0,.54f,0,.16f,.05f,Gold,90), S(0,.12f,.18f,.1f,0x3A2A10FF) } },
+        new() { Name = "Spinning Top", Value = 26, Weight = 1, Look = new[] { C(0,.12f,0,.44f,.24f,0xD8303AFF,.1f), C(0,.32f,0,.56f,.16f,0x2E7A46FF), C(0,.48f,0,.1f,.2f,0xE8C040FF) } },
+        new() { Name = "Tin Soldier", Value = 34, Weight = 1, Look = new[] { C(0,.03f,0,.34f,.06f,0x2E5A3AFF), C(0,.24f,0,.2f,.36f,0x2E4A8AFF), B(0,.38f,0,.24f,.18f,.18f,0xC8303AFF), S(0,.54f,0,.16f,0xF0C8A8FF), C(0,.68f,0,.16f,.18f,0x1E1E22FF) } },
+        new() { Name = "Glass Bauble", Value = 44, Weight = 1, Fragile = true, Look = new[] { S(0,.3f,0,.56f,0x3A6ADAFF), C(0,.62f,0,.16f,.1f,Gold), S(-.12f,.38f,.2f,.12f,0xF4F8FFFF,1,true) } },
+        new() { Name = "Toy Train", Value = 54, Weight = 2, Look = new[] { B(-.1f,.2f,0,.56f,.24f,.32f,0xC8303AFF), B(.18f,.36f,0,.2f,.28f,.32f,0x2E5A3AFF), C(-.25f,.38f,0,.12f,.2f,0x1E1E22FF), C(-.25f,.1f,.17f,.18f,.06f,0x1E1E22FF,1,90), C(.2f,.1f,.17f,.18f,.06f,0x1E1E22FF,1,90) } },
+        new() { Name = "Teddy Bear", Value = 64, Weight = 2, Look = new[] { S(0,.24f,0,.5f,0xA8743AFF,1.1f), S(0,.6f,0,.36f,0xA8743AFF), S(-.14f,.76f,0,.14f,0x8A5A2AFF), S(.14f,.76f,0,.14f,0x8A5A2AFF), S(0,.56f,.16f,.12f,0xD8B890FF), B(0,.42f,0,.3f,.06f,.3f,0xD8303AFF) } },
+        new() { Name = "Nutcracker", Value = 80, Weight = 3, Fragile = true, Look = new[] { C(0,.04f,0,.38f,.08f,0x1E1E22FF), C(0,.26f,0,.24f,.36f,0x2E3A6AFF), C(0,.56f,0,.3f,.26f,0xC8303AFF), S(0,.8f,0,.24f,0xF0C8A8FF), C(0,1.02f,0,.26f,.26f,0x1E1E22FF), B(0,.72f,.12f,.16f,.06f,.04f,0xF4F0E8FF) } },
+        new() { Name = "Golden Star", Value = 100, Weight = 2, Look = new[] { C(0,.06f,0,.24f,.12f,0x5A3A2AFF), S(0,.46f,0,.6f,Gold,.9f,true), B(0,.46f,0,.9f,.16f,.1f,Gold), B(0,.46f,0,.16f,.9f,.1f,Gold) } },
+        new() { Name = "Silver Sleigh Bell", Value = 124, Weight = 3, Look = new[] { S(0,.32f,0,.62f,Silver), T(0,.32f,0,.64f,.06f,0xA8B0B8FF), T(0,.68f,0,.2f,.06f,Silver,90), B(0,.18f,0,.46f,.04f,.06f,0x5A5E66FF), B(0,.06f,0,.7f,.1f,.14f,0xC8303AFF) } },
+        new() { Name = "Santa's Pocket Watch", Value = 160, Weight = 2, Look = new[] { C(0,.1f,0,.7f,.2f,Gold), C(0,.21f,0,.56f,.03f,0xF4F0E8FF), B(0,.23f,.08f,.05f,.02f,.18f,0x1E1E22FF), B(.06f,.23f,0,.14f,.02f,.04f,0x1E1E22FF), T(0,.1f,.42f,.18f,.05f,Gold), S(0,.25f,0,.06f,0xD8303AFF,1,true) } },
     };
 
     /// <summary>What's kept in the museum vault: whatever sits in there is one of these instead.</summary>

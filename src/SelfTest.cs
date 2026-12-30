@@ -4,13 +4,16 @@ namespace LintCondition;
 /// <summary>Headless checks: can every piece of loot be reached with starting gear, and does a night run cleanly?</summary>
 public static class SelfTest
 {
+    /// <summary>Which building level i is in: a house, then Santa's workshop, then the museum, round again.</summary>
+    static Site SiteOf(int i) => (i % 3) switch { 2 => Site.Museum, 1 => Site.Workshop, _ => Site.House };
+
     public static int Run(int levels)
     {
         int bad = 0, loot = 0;
         for (int i = 0; i < levels; i++)
         {
-            // Every third level is a museum heist.
-            int night = 1 + i % 9; var w = new World(1000 + i * 77, night, 1, new Upgrades(), i % 3 == 2);
+            // Houses, workshops and museums in turn.
+            int night = 1 + i % 9; var w = new World(1000 + i * 77, night, 1, new Upgrades(), SiteOf(i));
             w.Vacuums.Clear(); w.Dusters.Clear();
             loot += w.Loots.Count;
             // Reachability starts in the garden, so it also proves the house can be broken into.
@@ -26,7 +29,7 @@ public static class SelfTest
         int spotted = 0, captured = 0, banked = 0; 
         for (int i = 0; i < levels; i++)
         {
-            var rng = new Random(i); var w = new World(i, 1 + i % 9, 2, new Upgrades(), i % 3 == 2); var inp = new PlayerInput[2];
+            var rng = new Random(i); var w = new World(i, 1 + i % 9, 2, new Upgrades(), SiteOf(i)); var inp = new PlayerInput[2];
             for (int f = 0; f < 60 * (World.NightLength + 5) && !w.Won && !w.Lost; f++)
             {
                 if (f % 25 == 0) for (int p = 0; p < 2; p++)
@@ -121,14 +124,14 @@ public static class SelfTest
         // Loot scales with the party: a solo share each, so two players get twice the solo amount and four get four times
         // (capped by the display spots there are), and the quota is the same share of it either way.
         bool lootOk = true, catsOk = new[] { 1, 1, 1, 2 }.Select((n, i) => World.CatsFor(i + 1) == n).All(b => b); int lootMin = 999, lootMax = 0; float fill = 1; float catGap = 1e9f;
-        foreach (bool mu in new[] { false, true }) for (int n = 1; n <= 10; n += 3)
+        foreach (var site in new[] { Site.House, Site.Museum, Site.Workshop }) for (int n = 1; n <= 10; n += 3)
             {
-                int night = mu ? Math.Max(4, n) : n; var got = new int[5]; var quota = new float[5]; int spots = 0;
-                for (int pl = 1; pl <= 4; pl++) { var lw = new World(4400 + n, night, pl, new Upgrades(), mu); got[pl] = lw.Loots.Count; if (lw.Cats.Count != World.CatsFor(pl)) catsOk = false; for (int a = 0; a < lw.Cats.Count; a++) for (int b = a + 1; b < lw.Cats.Count; b++) catGap = MathF.Min(catGap, Vector3.Distance(lw.Cats[a].Pos, lw.Cats[b].Pos)); spots = lw.SpotCount; quota[pl] = lw.Quota / (float)lw.Total; if (pl == 4) fill = MathF.Min(fill, got[4] / (float)World.LootFor(night, 4)); }
+                int night = site switch { Site.Museum => Math.Max(4, n), Site.Workshop => Math.Max(3, n), _ => n }; var got = new int[5]; var quota = new float[5]; int spots = 0;
+                for (int pl = 1; pl <= 4; pl++) { var lw = new World(4400 + n, night, pl, new Upgrades(), site); got[pl] = lw.Loots.Count; if (lw.Cats.Count != World.CatsFor(pl)) catsOk = false; for (int a = 0; a < lw.Cats.Count; a++) for (int b = a + 1; b < lw.Cats.Count; b++) catGap = MathF.Min(catGap, Vector3.Distance(lw.Cats[a].Pos, lw.Cats[b].Pos)); spots = lw.SpotCount; quota[pl] = lw.Quota / (float)lw.Total; if (pl == 4) fill = MathF.Min(fill, got[4] / (float)World.LootFor(night, 4)); }
                 lootMin = Math.Min(lootMin, got[1]); lootMax = Math.Max(lootMax, got[4]);
                 bool scaled = Enumerable.Range(1, 4).All(pl => got[pl] == Math.Min(spots, World.LootFor(night, pl))) && got[1] == World.LootFor(night, 1) && got[2] == 2 * got[1];
                 bool fair = Enumerable.Range(2, 3).All(pl => MathF.Abs(quota[pl] - quota[1]) < .03f);
-                if (!scaled || !fair) { lootOk = false; Console.WriteLine($"  {(mu ? "museum" : "house")} night {night}: loot {got[1]}/{got[2]}/{got[3]}/{got[4]} for 1-4 players ({spots} spots), quota share {quota[1]:P0}/{quota[2]:P0}/{quota[3]:P0}/{quota[4]:P0}"); }
+                if (!scaled || !fair) { lootOk = false; Console.WriteLine($"  {site} night {night}: loot {got[1]}/{got[2]}/{got[3]}/{got[4]} for 1-4 players ({spots} spots), quota share {quota[1]:P0}/{quota[2]:P0}/{quota[3]:P0}/{quota[4]:P0}"); }
             }
         if (catGap < 6) catsOk = false; lootOk &= catsOk;
         Console.WriteLine($"Cats per party: {(catsOk ? "ok" : "FAILED")}, 1/1/1/2 cats for 1-4 players, a pair starting at least {catGap:0} apart");
@@ -322,7 +325,7 @@ public static class SelfTest
         int stranded = 0;
         for (int i = 0; i < levels; i++)
         {
-            var w = new World(1000 + i * 77, 1 + i % 9, 1, new Upgrades(), i % 3 == 2); var h = w.Humans[0];
+            var w = new World(1000 + i * 77, 1 + i % 9, 1, new Upgrades(), SiteOf(i)); var h = w.Humans[0];
             foreach (var r in w.Level.Rooms)
                 if (w.Level.Path(h.Pos, w.Level.NearestFree(r.Centre, true), true).Count == 0) { stranded++; Console.WriteLine($"  level {i}: the {h.Name} can't walk to the {r.Name}"); }
         }
@@ -356,7 +359,7 @@ public static class SelfTest
         float sweepMax = 0, tidyMax = 0;
         for (int i = 0; i < Math.Min(levels, 6); i++)
         {
-            var w = new World(2000 + i * 53, 1 + i, 1, new Upgrades(), i % 3 == 2); w.Vacuums.Clear(); w.Dusters.Clear(); w.Cats.Clear(); var h = w.Humans[0]; // no cat to spot the bunny waiting in the garden and call them away
+            var w = new World(2000 + i * 53, 1 + i, 1, new Upgrades(), SiteOf(i)); w.Vacuums.Clear(); w.Dusters.Clear(); w.Cats.Clear(); var h = w.Humans[0]; // no cat to spot the bunny waiting in the garden and call them away
             // Knock the loot nearest the far end off its shelf onto the floor of another room.
             var room = w.Level.Rooms.OrderBy(r => Vector3.Distance(r.Centre, h.Pos)).ElementAt(w.Level.Rooms.Count / 2);
             var stray = w.Loots.OrderBy(l => Vector3.Distance(l.Home, room.Centre)).First();
@@ -375,10 +378,10 @@ public static class SelfTest
         int falseAlarms = 0; float noticeMax = 0, againMax = 0;
         for (int i = 0; i < Math.Min(levels, 6); i++)
         {
-            var calm = new World(3000 + i * 41, 1 + i, 1, new Upgrades(), i % 3 == 2); calm.Vacuums.Clear(); calm.Dusters.Clear();
+            var calm = new World(3000 + i * 41, 1 + i, 1, new Upgrades(), SiteOf(i)); calm.Vacuums.Clear(); calm.Dusters.Clear();
             for (int f = 0; f < 60 * 60; f++) { calm.Update(new PlayerInput[1], 1 / 60f); calm.Events.Clear(); }
             falseAlarms += calm.Humans[0].Suspicion;
-            var w = new World(3000 + i * 41, 1 + i, 1, new Upgrades(), i % 3 == 2); w.Dusters.Clear(); w.Cats.Clear(); var h = w.Humans[0]; var thief = w.Players[0];
+            var w = new World(3000 + i * 41, 1 + i, 1, new Upgrades(), SiteOf(i)); w.Dusters.Clear(); w.Cats.Clear(); var h = w.Humans[0]; var thief = w.Players[0];
             // The bunny (still out in the garden, and with no cat about, so nobody chases it) has three pieces from the room furthest from the guard.
             var far = w.Level.Rooms.Where(r => w.Loots.Count(l => r.Contains(l.Home)) >= 3).OrderByDescending(r => Vector3.Distance(r.Centre, h.Pos)).First();
             foreach (var l in w.Loots.Where(l => far.Contains(l.Home)).Take(3)) { l.Holder = thief; l.Resting = false; thief.Held.Add(l); }
@@ -413,7 +416,7 @@ public static class SelfTest
         int blocked = 0, windows = 0, hung = 0, dropped = 0;
         for (int i = 0; i < levels; i++)
         {
-            var lv = new Level(700 + i * 37, 1 + i % 9, i % 3 == 2);
+            var lv = new Level(700 + i * 37, 1 + i % 9, SiteOf(i));
             foreach (var v in lv.Views)
             {
                 if (v.Off) { dropped++; continue; }
@@ -462,12 +465,29 @@ public static class SelfTest
             if (inside.Count < 3) RoomFail($"museum {i}: only {inside.Count} pieces in the vault");
             if (inside.Any(l => !Catalogue.Vault.Contains(l.Def)) || mw.Loots.Any(l => !v.Contains(l.Home) && Catalogue.Vault.Contains(l.Def))) RoomFail($"museum {i}: vault treasure in the wrong place");
         }
-        Console.WriteLine($"Rooms: {(roomFails == 0 ? "ok" : "FAILED")}, a walled-in kitchen and bathroom in all {houses} houses ({kSpots / houses} and {bSpots / houses} loot spots in them on average), and a vault in all {museums} museums holding {vaultLoot / Math.Max(1, museums)} treasures on average");
+        // Santa's workshop: the tree is always up, no kitchen, bathroom or vault, nothing but toys to steal, and the head elf on duty.
+        int shops = 0, trees = 0, toySpots = 0;
+        for (int i = 0; i < Math.Max(levels / 2, 8); i++)
+        {
+            var sw = new World(2600 + i * 37, 1 + i % 9, 1 + i % 4, new Upgrades(), Site.Workshop); var lv = sw.Level; shops++;
+            var tree = lv.Rooms.FirstOrDefault(r => r.T.Centre == Centre.Tree);
+            if (lv.Rooms.Count(r => r.T.Centre == Centre.Tree) != 1 || lv.Rooms.Count(r => r.T.Tiles) > 1) RoomFail($"workshop {i}: {lv.Rooms.Count(r => r.T.Centre == Centre.Tree)} tree rooms, {lv.Rooms.Count(r => r.T.Tiles)} kitchens");
+            if (tree == null) RoomFail($"workshop {i}: no tree room");
+            else if (lv.Solids.Any(s => tree.Contains(s.B.Min + (s.B.Max - s.B.Min) / 2) && s.B.Max.Y > 11 && s.B.Max.Y < 12 && s.B.Max.X - s.B.Min.X < 2.6f)) trees++;
+            if (lv.Kitchen != null || lv.Bathroom != null || lv.Vault != null) RoomFail($"workshop {i}: has a kitchen, bathroom or vault");
+            if (!lv.Entries.Any(e => e.Name == "LETTER SLOT") || !lv.Entries.Any(e => e.Name == "ELF FLAP")) RoomFail($"workshop {i}: the ways in aren't named for the workshop");
+            if (sw.Loots.Any(l => !Catalogue.Workshop.Contains(l.Def))) RoomFail($"workshop {i}: loot that isn't a toy");
+            if (sw.Humans.Count == 0 || sw.Humans.Any(h => !h.Elf || h.Name != "head elf")) RoomFail($"workshop {i}: no head elf on duty");
+            if (lv.Rooms.Count != lv.Rooms.Select(r => r.Name).Distinct().Count()) RoomFail($"workshop {i}: two rooms share a name");
+            toySpots += lv.Spots.Count;
+        }
+        if (trees < shops) RoomFail($"workshop: the tree only stood in {trees} of {shops} workshops");
+        Console.WriteLine($"Rooms: {(roomFails == 0 ? "ok" : "FAILED")}, a walled-in kitchen and bathroom in all {houses} houses ({kSpots / houses} and {bSpots / houses} loot spots in them on average), a vault in all {museums} museums holding {vaultLoot / Math.Max(1, museums)} treasures on average, and the tree in {trees} of {shops} workshops ({toySpots / shops} loot spots)");
         // Entries: from the lawn in front of every way in, walking at it (climbing where needed) gets a bunny inside.
         int shut = 0, tried = 0;
         for (int i = 0; i < levels; i++)
         {
-            var ew = new World(900 + i * 41, 1 + i % 9, 1, new Upgrades(), i % 3 == 2); ew.Vacuums.Clear(); ew.Humans.Clear(); var ep = ew.Players[0];
+            var ew = new World(900 + i * 41, 1 + i % 9, 1, new Upgrades(), SiteOf(i)); ew.Vacuums.Clear(); ew.Humans.Clear(); var ep = ew.Players[0];
             foreach (var (pos, name) in ew.Level.Entries)
             {
                 tried++;
@@ -497,7 +517,7 @@ public static class SelfTest
         int binBad = 0, binFar = 0; float binMin = 1e9f;
         for (int i = 0; i < levels; i++)
         {
-            var bw = new World(900 + i * 41, 1 + i % 9, 4, new Upgrades(), i % 3 == 2); bw.Vacuums.Clear(); bw.Humans.Clear(); bw.Cats.Clear(); bw.Dusters.Clear();
+            var bw = new World(900 + i * 41, 1 + i % 9, 4, new Upgrades(), SiteOf(i)); bw.Vacuums.Clear(); bw.Humans.Clear(); bw.Cats.Clear(); bw.Dusters.Clear();
             var lv = bw.Level; string? why = null;
             float away = Math.Min(MathF.Abs(lv.Bin.X - lv.DoorX), MathF.Abs(lv.Bin.X - lv.WindowX)); binMin = Math.Min(binMin, away);
             if (lv.Bin.Z < lv.HouseD + 1 || lv.Inside(lv.BinSpawn)) why = "it's not outside";
@@ -525,7 +545,7 @@ public static class SelfTest
         bool catOk = true; float catCover = 1, catTime = 0; int catCross = 99;
         for (int i = 0; i < Math.Min(levels, 6); i++)
         {
-            var cw = new World(1500 + i * 61, 1 + i, 1, new Upgrades(), i % 3 == 2); cw.Vacuums.Clear(); cw.Humans.Clear(); cw.Dusters.Clear();
+            var cw = new World(1500 + i * 61, 1 + i, 1, new Upgrades(), SiteOf(i)); cw.Vacuums.Clear(); cw.Humans.Clear(); cw.Dusters.Clear();
             var lurker = cw.Players[0]; var cat = cw.Cats[0]; float covered = -1; // the bunny waits down the vent, out of sight
             for (int f = 0; f < 60 * (int)World.NightLength; f++)
             {
@@ -534,12 +554,12 @@ public static class SelfTest
                 if (covered < 0 && cat.ZonesVisited >= cat.ZoneCount * .9f && cat.Crossings >= 2) covered = f / 60f;
             }
             float frac = cat.ZonesVisited / (float)cat.ZoneCount; catCover = MathF.Min(catCover, frac); catCross = Math.Min(catCross, cat.Crossings); catTime = MathF.Max(catTime, covered);
-            if (covered < 0) { catOk = false; Console.WriteLine($"  level {i}: the cat covered {cat.ZonesVisited}/{cat.ZoneCount} areas and went in or out {cat.Crossings} times in a night"); }
+            if (covered < 0) { catOk = false; Console.WriteLine($"  level {i}: the cat covered {cat.ZonesVisited}/{cat.ZoneCount} areas and went in or out {cat.Crossings} times in a night (never got to {string.Join(", ", cat.Unvisited)}; ended at {cat.Pos}, {cat.State})"); }
         }
         int pounced = 0, yowled = 0, highPounced = 0, climbedTo = 0, perches = 0;
         for (int i = 0; i < 6; i++)
         {
-            var cw = new World(1700 + i * 29, 3, 1, new Upgrades(), i % 3 == 2); cw.Vacuums.Clear(); cw.Humans.Clear(); cw.Dusters.Clear();
+            var cw = new World(1700 + i * 29, 3, 1, new Upgrades(), SiteOf(i)); cw.Vacuums.Clear(); cw.Humans.Clear(); cw.Dusters.Clear();
             var cat = cw.Cats[0]; var p = cw.Players[0];
             // A bunny on the floor a few strides in front of it, carrying three things.
             Vector3 spot = cat.Pos; for (float d = 6; d > 3; d -= .5f) { var q = cat.Pos + cat.Fwd * d; if (cw.Level.CatFree(q) && cw.Level.Sees(cat.Eye, q + new Vector3(0, .45f, 0))) { spot = q; break; } }
@@ -596,7 +616,7 @@ public static class SelfTest
         int called = 0, vacCalled = 0, callTrials = 0;
         for (int i = 0; i < 6; i++)
         {
-            var cw = new World(1900 + i * 31, 3, 1, new Upgrades(), i % 3 == 2); cw.Dusters.Clear();
+            var cw = new World(1900 + i * 31, 3, 1, new Upgrades(), SiteOf(i)); cw.Dusters.Clear();
             var cat = cw.Cats[0]; var p = cw.Players[0]; var h = cw.Humans[0];
             // The cat somewhere well away from the person, staring up at a bunny hovering out of reach.
             var spot = cw.Level.CatZones().Select(z => cw.Level.CatNearestFree(new Vector3((z.X0 + z.X1) / 2, 0, (z.Z0 + z.Z1) / 2)))
@@ -654,7 +674,7 @@ public static class SelfTest
         int fights = 0;
         for (int i = 0; i < Math.Min(levels, 9); i++)
         {
-            var lv = new Level(500 + i * 31, 1 + i, i % 3 == 2); var found = ZFights(lv); fights += found.Count;
+            var lv = new Level(500 + i * 31, 1 + i, SiteOf(i)); var found = ZFights(lv); fights += found.Count;
             foreach (var f in found.Take(4)) Console.WriteLine($"  level {i}{(lv.Museum ? " (museum)" : "")}: z-fight at {f}");
         }
         Console.WriteLine($"Flicker: {(fights == 0 ? "ok" : "FAILED")}, {fights} coplanar overlaps");
@@ -743,7 +763,7 @@ public static class SelfTest
             var up = new Upgrades(); up.Levels[1] = 2;
             guests[0].SendKit(new[] { 0, 1, 0, 3, 0 }, "Pip"); guests[1].SendKit(new[] { 0, 0, 0, 0, 2 }, "  Sir Fluffington the Third\n"); guests[2].SendKit(new int[5]);
             Thread.Sleep(150); host.Lobby();
-            var w = host.Begin(777, 3, false, up, "Biscuit"); Thread.Sleep(150);
+            var w = host.Begin(777, 3, Site.House, up, "Biscuit"); Thread.Sleep(150);
             foreach (var g in guests) g.Pump(stray);
             if (guests.Any(g => g.World == null || g.World.Players.Count != 4)) Fail("guests didn't start the night");
             else
@@ -858,7 +878,7 @@ public static class SelfTest
         var t0 = DateTime.UtcNow; while (host.Guests < 1 && DateTime.UtcNow - t0 < TimeSpan.FromSeconds(15)) Thread.Sleep(20);
         if (host.Guests < 1) { try { child.Kill(); } catch { } return "the second process never joined"; }
         host.Lobby(); Thread.Sleep(100);
-        var w = host.Begin(4242, 5, false, new Upgrades()); var pending = new PlayerInput[World.MaxPlayers];
+        var w = host.Begin(4242, 5, Site.House, new Upgrades()); var pending = new PlayerInput[World.MaxPlayers];
         for (int f = 0; f < 60 * 5; f++)
         {
             host.Pump(pending); pending[0] = new PlayerInput { Move = new(0, 1) };
