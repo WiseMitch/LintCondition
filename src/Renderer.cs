@@ -264,7 +264,8 @@ void main(){
     /// <summary>The house has more lamps than the shader takes, so each view gets the ones nearest its camera.</summary>
     void PickLamps(Vector3 eye)
     {
-        var near = lamps.OrderBy(x => Vector3.Distance(x.Pos, eye) - x.Radius).Take(MaxLamps).ToArray();
+        // (Lamps a floor or more away count as further off: they're behind a floor or ceiling.)
+        var near = lamps.OrderBy(x => Vector3.Distance(x.Pos, eye) - x.Radius + (MathF.Abs(x.Pos.Y - eye.Y) > 12 ? 40 : 0)).Take(MaxLamps).ToArray();
         SetShaderValue(shader, U("nLamp"), near.Length, ShaderUniformDataType.Int);
         if (near.Length == 0) return;
         SetShaderValueV(shader, U("lampPos"), near.Select(x => new Vector4(x.Pos, x.Radius)).ToArray(), ShaderUniformDataType.Vec4, near.Length);

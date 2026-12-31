@@ -780,7 +780,21 @@ public class Game
             for (int k = 0; k < 2; k++)
             {
                 float ex = k == 0 ? rm.X0 + 1.2f : rm.X1 - 1.2f, ax = k == 0 ? rm.X1 - 2 : rm.X0 + 2;
-                eyes[0].Cam = new Camera3D(new(ex, 11.5f, rm.Z1 - 1.2f), new(ax, 2.5f, rm.Z0 + 2), Vector3.UnitY, 62, CameraProjection.Perspective); Snap(k == 0 ? n : n + "-2");
+                eyes[0].Cam = new Camera3D(new(ex, rm.Y + 11.5f, rm.Z1 - 1.2f), new(ax, rm.Y + 2.5f, rm.Z0 + 2), Vector3.UnitY, 62, CameraProjection.Perspective); Snap(k == 0 ? n : n + "-2");
+            }
+        }
+        Stairs("7k");
+        // Each flight of stairs: from the foot, looking up it, and from the landing above, looking down the stairwell.
+        void Stairs(string n)
+        {
+            int k = 0;
+            foreach (var fl in world.Level.Flights)
+            {
+                var foot = fl.P(fl.Bot - fl.Dir * 2.3f, fl.Y0 + 3.5f);
+                eyes[0].Cam = new Camera3D(foot, fl.P(fl.End, fl.Y1 + 1), Vector3.UnitY, 70, CameraProjection.Perspective); Snap($"{n}-stairs{k}-up");
+                var top = fl.P(fl.End + fl.Dir * 3, 0, -3.5f); top.Y = fl.Y1 + 9;
+                eyes[0].Cam = new Camera3D(top, fl.P((fl.Bot + fl.End) / 2, fl.Y0 + 4), Vector3.UnitY, 60, CameraProjection.Perspective); Snap($"{n}-stairs{k}-down");
+                k++;
             }
         }
         // Round the side and back: an overview from behind, then the back way in and the side window close up.
@@ -799,7 +813,7 @@ public class Game
         // Museum night: the plaza, an overview, and a look round the galleries.
         players = 1; save.Night = 4; site = Site.Museum; StartNight(21); site = Site.House; p = world.Players[0];
         for (int i = 0; i < 30; i++) { world.Update(new PlayerInput[1], 1 / 60f); Follow(0, .05f); } Snap("10-museum-plaza");
-        eyes[0].Cam = new Camera3D(new(world.Level.W / 2, 40, world.Level.D + 16), new(world.Level.W / 2, 0, world.Level.D / 2 - 4), Vector3.UnitY, 50, CameraProjection.Perspective); Snap("11-museum-overview"); Grounds("11");
+        eyes[0].Cam = new Camera3D(new(world.Level.W / 2, 40, world.Level.D + 16), new(world.Level.W / 2, 0, world.Level.D / 2 - 4), Vector3.UnitY, 50, CameraProjection.Perspective); Snap("11-museum-overview"); Grounds("11"); Stairs("11f");
         var hall = world.Level.EntryRoom; Put(new Vector3(world.Level.DoorX, .1f, hall.Z1 - 3), 0, .05f); Snap("12-museum-hall");
         var deep = world.Level.Rooms.First(r => r.Row == 0 && r != world.Level.Vault); Put(deep.Centre + new Vector3(0, .1f, (deep.Z1 - deep.Z0) / 2 - 2.5f), 0, -.1f); Snap("13-museum-gallery");
         // The vault: its door standing ajar, seen from the gallery, then the strongroom inside.
@@ -807,8 +821,8 @@ public class Game
         {
             var vd = world.Level.VaultDoorAt;
             eyes[0].Cam = new Camera3D(vd + new Vector3(7, 7, 15), vd + new Vector3(0, 4, 0), Vector3.UnitY, 55, CameraProjection.Perspective); Snap("13b-vault-door");
-            eyes[0].Cam = new Camera3D(new(vault.X0 + 1.2f, 12, vault.Z1 - 1.2f), new(vault.X1 - 2, 2.5f, vault.Z0 + 2), Vector3.UnitY, 62, CameraProjection.Perspective); Snap("13d-vault-inside");
-            eyes[0].Cam = new Camera3D(new(vault.X1 - 1.2f, 12, vault.Z0 + 1.2f), new(vault.X0 + 2, 2.5f, vault.Z1 - 2), Vector3.UnitY, 62, CameraProjection.Perspective); Snap("13e-vault-inside-2");
+            eyes[0].Cam = new Camera3D(new(vault.X0 + 1.2f, vault.Y + 12, vault.Z1 - 1.2f), new(vault.X1 - 2, vault.Y + 2.5f, vault.Z0 + 2), Vector3.UnitY, 62, CameraProjection.Perspective); Snap("13d-vault-inside");
+            eyes[0].Cam = new Camera3D(new(vault.X1 - 1.2f, vault.Y + 12, vault.Z0 + 1.2f), new(vault.X0 + 2, vault.Y + 2.5f, vault.Z1 - 2), Vector3.UnitY, 62, CameraProjection.Perspective); Snap("13e-vault-inside-2");
         }
         // The people on duty, seen from bunny height: the guard here, then the maid in a house.
         Kit(world.Cats[0], "16-museum-cat");
@@ -820,16 +834,17 @@ public class Game
         for (int i = 0; i < 30; i++) { world.Update(new PlayerInput[1], 1 / 60f); Follow(0, .05f); } Snap("20-workshop-yard");
         eyes[0].Cam = new Camera3D(new(world.Level.W / 2, 40, world.Level.D + 16), new(world.Level.W / 2, 0, world.Level.D / 2 - 4), Vector3.UnitY, 50, CameraProjection.Perspective); Snap("21-workshop-overview"); Grounds("21");
         { var dx = world.Level.DoorX; var hd = world.Level.HouseD; eyes[0].Cam = new Camera3D(new(dx + 6, 6, hd + 16), new(dx, 6, hd), Vector3.UnitY, 55, CameraProjection.Perspective); Snap("21b-workshop-front"); }
+        Stairs("21f");
         foreach (var (rm, n) in world.Level.Rooms.Select((r, n) => (r, n)))
         {
-            eyes[0].Cam = new Camera3D(new(rm.X0 + 1.2f, 12, rm.Z1 - 1.2f), new(rm.X1 - 2, 2.5f, rm.Z0 + 2), Vector3.UnitY, 62, CameraProjection.Perspective);
+            eyes[0].Cam = new Camera3D(new(rm.X0 + 1.2f, rm.Y + 12, rm.Z1 - 1.2f), new(rm.X1 - 2, rm.Y + 2.5f, rm.Z0 + 2), Vector3.UnitY, 62, CameraProjection.Perspective);
             Snap($"22-workshop-room{n}-{new string(rm.Name.Where(char.IsLetter).ToArray())}");
         }
         Person(world.Humans[0], "23-head-elf");
         // The cat close up at bunny height: strolling, sat, stalking and mid-pounce.
         void Kit(Cat c, string name)
         {
-            var at = world.Level.CatNearestFree(world.Level.Start + new Vector3(5, 0, -5)); c.Pos = at; c.Yaw = 0; c.Ground = 0; if (name == "17-cat") c.Coat = 0; // in the open, where it shows
+            var at = world.Level.CatNearestFree(world.Level.Start + new Vector3(5, 0, -5)); c.Pos = at; c.Base = at.Y; c.Yaw = 0; c.Ground = 0; if (name == "17-cat") c.Coat = 0; // in the open, where it shows
             void Pose(string n) { eyes[0].Cam = new Camera3D(at + new Vector3(4.2f, 1.6f, 2.4f), at + new Vector3(0, 1.1f, .3f), Vector3.UnitY, 55, CameraProjection.Perspective); Snap(name + n); }
             c.State = Cat.Mode.Prowl; c.Gait = 1; c.Crouch = 0; c.Phase = .8f; Pose("-walk");
             c.State = Cat.Mode.Sit; c.Gait = 0; Pose("-sit");

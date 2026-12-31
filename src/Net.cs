@@ -24,7 +24,7 @@ public enum Msg : byte { Lobby = 1, Start = 2, Snap = 3, Refuse = 4, Closed = 5,
 public sealed class SecureLink : IDisposable
 {
     public const int Port = 27015, MaxFrame = 1 << 20, Iterations = 150_000;
-    static readonly byte[] Magic = "LINT"u8.ToArray(); const byte Version = 1;
+    static readonly byte[] Magic = "LINT"u8.ToArray(); const byte Version = 2;
 
     readonly TcpClient tcp; readonly NetworkStream ns; readonly AesGcm tx, rx; ulong txN, rxN;
     readonly BlockingCollection<byte[]> outbox = new();
@@ -414,13 +414,13 @@ public static class Net
     }
     static void CatState(BinaryWriter w, World x, Cat c)
     {
-        w.Write((byte)c.State); V3(w, c.Pos); foreach (var f in new[] { c.Yaw, c.Alert, c.Speed, c.Gait, c.Phase, c.Turn, c.Ground, c.Leap, c.LeapDur, c.Hop, c.Crouch }) w.Write(f); w.Write(c.Striking);
+        w.Write((byte)c.State); V3(w, c.Pos); foreach (var f in new[] { c.Yaw, c.Alert, c.Speed, c.Gait, c.Phase, c.Turn, c.Ground, c.Leap, c.LeapDur, c.Hop, c.Crouch, c.Base }) w.Write(f); w.Write(c.Striking);
     }
     static void ReadCat(BinaryReader r, World x, Cat c)
     {
         c.State = (Cat.Mode)r.ReadByte(); c.Pos = RV3(r);
         c.Yaw = r.ReadSingle(); c.Alert = r.ReadSingle(); c.Speed = r.ReadSingle(); c.Gait = r.ReadSingle(); c.Phase = r.ReadSingle(); c.Turn = r.ReadSingle();
-        c.Ground = r.ReadSingle(); c.Leap = r.ReadSingle(); c.LeapDur = r.ReadSingle(); c.Hop = r.ReadSingle(); c.Crouch = r.ReadSingle(); c.Striking = r.ReadBoolean();
+        c.Ground = r.ReadSingle(); c.Leap = r.ReadSingle(); c.LeapDur = r.ReadSingle(); c.Hop = r.ReadSingle(); c.Crouch = r.ReadSingle(); c.Base = r.ReadSingle(); c.Striking = r.ReadBoolean();
     }
 
     static byte[] Blob(Action<BinaryWriter> f) { var ms = new MemoryStream(); var w = new BinaryWriter(ms); f(w); w.Flush(); return ms.ToArray(); }

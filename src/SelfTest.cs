@@ -20,8 +20,14 @@ public static class SelfTest
             int all = w.Loots.Count; var miss = Unreachable(w); bad += miss.Count;
             if (miss.Count == all) Console.WriteLine($"  level {i} night {night}: could not break in");
             foreach (var m in miss) Console.WriteLine($"  level {i} night {night}: cannot reach {m.Def.Name} at {m.Pos}");
-            var cut = new List<Vector3>(); var v0 = new Vacuum { Pos = w.Level.Dock };
-            for (int x = 0; x < w.Level.Gw; x += 3) for (int z = 0; z < w.Level.Gd; z += 3) if (w.Level.Free(x, z) && w.Level.Path(v0.Pos, new(x + .5f, 0, z + .5f)).Count == 0) cut.Add(new(x + .5f, 0, z + .5f));
+            // Every storey's floor is one piece for its vacuums (they don't do stairs).
+            var cut = new List<Vector3>();
+            foreach (var s in w.Level.Storeys)
+            {
+                var from = s == w.Level.Main ? w.Level.Dock : w.Level.NearestFree(s.Rooms[0].Centre, false, s.Index);
+                for (int x = 0; x < w.Level.Gw; x += 3) for (int z = 0; z < w.Level.Gd; z += 3)
+                    if (w.Level.Free(s.Index, x, z) && w.Level.Path(from, new(x + .5f, s.Y, z + .5f), floor: s.Index).Count == 0) cut.Add(new(x + .5f, s.Y, z + .5f));
+            }
             if (cut.Count > 0) Console.WriteLine($"  level {i}: {cut.Count} nav cells cut off, e.g. {string.Join(", ", cut.Take(3).Select(p => $"{p.X},{p.Z} ({w.Level.RoomAt(p)?.Name})"))}");
         }
         Console.WriteLine($"Reach: {loot - bad}/{loot} loot reachable across {levels} levels");
@@ -424,6 +430,7 @@ public static class SelfTest
                 float d0 = MathF.Min(v.Face, v.Face + v.Inward * Level.ViewDepth), d1 = MathF.Max(v.Face, v.Face + v.Inward * Level.ViewDepth);
                 foreach (var s in lv.Standing)
                 {
+                    if (MathF.Abs(s.Base - v.Base) > 1) continue; // another storey
                     bool front = v.AlongX ? s.X0 < v.A1 && s.X1 > v.A0 && s.Z0 < d1 && s.Z1 > d0 : s.Z0 < v.A1 && s.Z1 > v.A0 && s.X0 < d1 && s.X1 > d0;
                     if (front && s.Top > v.Y0 + .1f) { blocked++; if (blocked <= 4) Console.WriteLine($"  level {i}: something {s.Top:0.0} tall stands in front of a {(v.Window ? "window" : "picture")} at {v.A0:0.0}-{v.A1:0.0} on the wall at {v.Face:0.0}"); }
                 }
@@ -444,7 +451,7 @@ public static class SelfTest
             var (kd, ko) = lv.Joins(k); var (bd, bo) = lv.Joins(b);
             if (ko > 0 || kd == 0) RoomFail($"house {i}: the kitchen has {kd} doors and {ko} open walls");
             if (bo > 0 || bd != 1) RoomFail($"house {i}: the bathroom has {bd} doors and {bo} open walls");
-            var bedNext = lv.Rooms.Any(r => r.T.Feature == Piece.Bed && Math.Abs(r.Col - b.Col) + Math.Abs(r.Row - b.Row) == 1);
+            var bedNext = lv.Rooms.Any(r => r.T.Feature == Piece.Bed && r.Floor == b.Floor && Math.Abs(r.Col - b.Col) + Math.Abs(r.Row - b.Row) == 1);
             if (!bedNext) RoomFail($"house {i}: no bedroom beside the bathroom");
             kSpots += lv.Spots.Count(s => k.Contains(s)); bSpots += lv.Spots.Count(s => b.Contains(s));
             if (lv.Rooms.Count != lv.Rooms.Select(r => r.Name).Distinct().Count()) RoomFail($"house {i}: two rooms share a name");
@@ -460,7 +467,7 @@ public static class SelfTest
             if (v.Row != 0 || v.Name != "Vault") RoomFail($"museum {i}: the vault isn't a back room");
             var (vd, vo) = lv.Joins(v); if (vd != 1 || vo != 0) RoomFail($"museum {i}: the vault has {vd} doors and {vo} open walls");
             if (v.Contains(new(lv.BackX, 0, 2), .1f) || v.Contains(new(lv.SideAt - lv.SideOut, 0, lv.SideZ), .1f) || lv.VentRoom == v) RoomFail($"museum {i}: a way in or the vent is in the vault");
-            if (lv.Views.Any(w => v.Contains(w.AlongX ? new(w.A0 / 2 + w.A1 / 2, 0, w.Face + w.Inward) : new(w.Face + w.Inward, 0, w.A0 / 2 + w.A1 / 2)))) RoomFail($"museum {i}: a window or painting in the vault");
+            if (lv.Views.Any(w => !w.Off && v.Contains(w.AlongX ? new(w.A0 / 2 + w.A1 / 2, w.Base, w.Face + w.Inward) : new(w.Face + w.Inward, w.Base, w.A0 / 2 + w.A1 / 2)))) RoomFail($"museum {i}: a window or painting in the vault");
             var inside = mw.Loots.Where(l => v.Contains(l.Home)).ToList(); vaultLoot += inside.Count;
             if (inside.Count < 3) RoomFail($"museum {i}: only {inside.Count} pieces in the vault");
             if (inside.Any(l => !Catalogue.Vault.Contains(l.Def)) || mw.Loots.Any(l => !v.Contains(l.Home) && Catalogue.Vault.Contains(l.Def))) RoomFail($"museum {i}: vault treasure in the wrong place");
@@ -562,15 +569,21 @@ public static class SelfTest
             var cw = new World(1700 + i * 29, 3, 1, new Upgrades(), SiteOf(i)); cw.Vacuums.Clear(); cw.Humans.Clear(); cw.Dusters.Clear();
             var cat = cw.Cats[0]; var p = cw.Players[0];
             // A bunny on the floor a few strides in front of it, carrying three things.
-            Vector3 spot = cat.Pos; for (float d = 6; d > 3; d -= .5f) { var q = cat.Pos + cat.Fwd * d; if (cw.Level.CatFree(q) && cw.Level.Sees(cat.Eye, q + new Vector3(0, .45f, 0))) { spot = q; break; } }
-            if (spot == cat.Pos) { cat.Yaw += MathF.PI; spot = cat.Pos + cat.Fwd * 4; }
-            p.Pos = new(spot.X, .02f, spot.Z); p.Vel = default;
+            // (In front of it if there's a clear spot there, else turned to face the first clear spot round about.)
+            Vector3 spot = cat.Pos; float yaw0 = cat.Yaw;
+            for (int k = 0; k < 16 && spot == cat.Pos; k++)
+            {
+                cat.Yaw = yaw0 + (k % 2 == 0 ? 1 : -1) * ((k + 1) / 2) * MathF.PI / 8;
+                for (float d = 6; d > 3; d -= .5f) { var q = cat.Pos + cat.Fwd * d; if (cw.Level.CatFree(q) && cw.Level.Sees(cat.Eye, q + new Vector3(0, .45f, 0))) { spot = q; break; } }
+            }
+            if (spot == cat.Pos) { cat.Yaw = yaw0 + MathF.PI; spot = cat.Pos + cat.Fwd * 4; }
+            p.Pos = new(spot.X, spot.Y + .02f, spot.Z); p.Vel = default;
             for (int k = 0; k < 3; k++) { var l = new Loot { Def = Catalogue.All[0], Holder = p, Resting = false }; cw.Loots.Add(l); p.Held.Add(l); }
             bool hit = false;
             for (int f = 0; f < 60 * 20 && !hit; f++) { cw.Update(new PlayerInput[1], 1 / 60f); hit = cw.Events.Any(e => e.Kind == Ev.Pounce); cw.Events.Clear(); }
             if (hit && p.Held.Count < 3) pounced++;
             // Now up on furniture out of reach from the floor but within a leap: it should bound up after the bunny and pounce.
-            var tall = cw.Level.Solids.Where(s => s.B.Max.Y > 4.8f && s.B.Max.Y < Cat.LeapUp - .2f && s.B.Max.X - s.B.Min.X > 1.5f && s.B.Max.Z - s.B.Min.Z > 1.5f && cw.Level.Inside(s.B.Min) && cw.Level.Inside(s.B.Max))
+            var tall = cw.Level.Solids.Where(s => cw.Level.Above(s.B.Max) > 4.8f && cw.Level.Above(s.B.Max) < Cat.LeapUp - .2f && s.B.Max.X - s.B.Min.X > 1.5f && s.B.Max.Z - s.B.Min.Z > 1.5f && cw.Level.Inside(s.B.Min) && cw.Level.Inside(s.B.Max))
                 .OrderBy(s => Vector3.Distance((s.B.Min + s.B.Max) / 2, cat.Pos)).ToList();
             foreach (var s in tall)
             {
@@ -585,7 +598,7 @@ public static class SelfTest
                 }
                 if (beside == null) continue;
                 p.Pos = top; p.Vel = default; p.Captured = 0; p.Shaken = 0;
-                var near = beside.Value; cat.Pos = near; cat.Ground = 0; cat.Yaw = MathF.Atan2(c.X - near.X, c.Z - near.Z); cat.Notice(p); // it watched the bunny climb up there
+                var near = beside.Value; cat.Pos = near; cat.Base = near.Y; cat.Ground = 0; cat.Yaw = MathF.Atan2(c.X - near.X, c.Z - near.Z); cat.Notice(p); // it watched the bunny climb up there
                 int climbs0 = cat.Climbs; bool up = false;
                 for (int f = 0; f < 60 * 10 && !up; f++)
                 {
@@ -601,7 +614,7 @@ public static class SelfTest
             {
                 var open = cw.Level.CatNearestFree(cw.Level.Start + new Vector3(4, 0, -4));
                 var sky = new Vector3(open.X, 14, open.Z);
-                cat.Pos = cw.Level.CatNearestFree(open + new Vector3(2, 0, 0)); cat.Ground = 0; cat.State = Cat.Mode.Chase; cat.Alert = 1; cat.Timer = 3; cat.Yaw = MathF.Atan2(open.X - cat.Pos.X, open.Z - cat.Pos.Z);
+                cat.Pos = cw.Level.CatNearestFree(open + new Vector3(2, 0, 0)); cat.Base = cat.Pos.Y; cat.Ground = 0; cat.State = Cat.Mode.Chase; cat.Alert = 1; cat.Timer = 3; cat.Yaw = MathF.Atan2(open.X - cat.Pos.X, open.Z - cat.Pos.Z);
                 bool meow = false, jumped = false;
                 for (int f = 0; f < 60 * 6; f++)
                 {
@@ -619,9 +632,9 @@ public static class SelfTest
             var cw = new World(1900 + i * 31, 3, 1, new Upgrades(), SiteOf(i)); cw.Dusters.Clear();
             var cat = cw.Cats[0]; var p = cw.Players[0]; var h = cw.Humans[0];
             // The cat somewhere well away from the person, staring up at a bunny hovering out of reach.
-            var spot = cw.Level.CatZones().Select(z => cw.Level.CatNearestFree(new Vector3((z.X0 + z.X1) / 2, 0, (z.Z0 + z.Z1) / 2)))
+            var spot = cw.Level.CatZones().Select(z => cw.Level.CatNearestFree(new Vector3((z.X0 + z.X1) / 2, z.Y, (z.Z0 + z.Z1) / 2)))
                 .OrderByDescending(q => Vector3.Distance(q, h.Pos)).First();
-            cat.Pos = spot; cat.Ground = 0; p.Pos = spot + new Vector3(0, 14, 0); p.Vel = default; p.Inside = cw.Level.Inside(spot);
+            cat.Pos = spot; cat.Base = spot.Y; cat.Ground = 0; p.Pos = spot + new Vector3(0, 14, 0); p.Vel = default; p.Inside = cw.Level.Inside(spot);
             foreach (var v in cw.Vacuums) { v.State = Vacuum.Mode.Patrol; v.Alert = 0; }
             cat.State = Cat.Mode.Chase; cat.Alert = 1; cat.Timer = 3;
             bool meowed = false, came = false, vac = false;

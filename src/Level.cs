@@ -35,6 +35,8 @@ public enum Piece
     Workbench, ToyShelf, Presents, Tree, Sack, RockingHorse,
     // museum exhibits
     Plinth, Statue, Armour, Sarcophagus, Skeleton, Bench,
+    // cellars and attics
+    WineRack, Trunk,
 }
 /// <summary>The buildings there are to rob.</summary>
 public enum Site : byte { House, Museum, Workshop }
@@ -50,17 +52,57 @@ public record Theme(string Name, uint Paper, uint Stripe, uint Panel, uint Trim,
 public class Room
 {
     public string Name = ""; public Theme T = null!; public int Col, Row; public bool Front;
+    /// <summary>Which storey it's on (an index into Level.Storeys) and the height of its floor.</summary>
+    public int Floor; public float Y;
+    /// <summary>On the lowest or the highest storey: nothing below or above to share the height with.</summary>
+    public bool Bottom = true, Top = true;
+    /// <summary>A flight of stairs stands in it (going up from here, or arriving from below).</summary>
+    public bool Stair;
     /// <summary>Inner wall faces.</summary>
     public float X0, Z0, X1, Z1;
     public int[] Xi = Array.Empty<int>(), Zi = Array.Empty<int>();
-    public bool Contains(Vector3 p, float slack = 0) => p.X > X0 - slack && p.X < X1 + slack && p.Z > Z0 - slack && p.Z < Z1 + slack;
-    public Vector3 Centre => new((X0 + X1) / 2, 0, (Z0 + Z1) / 2);
+    public bool Contains(Vector3 p, float slack = 0) => p.X > X0 - slack && p.X < X1 + slack && p.Z > Z0 - slack && p.Z < Z1 + slack
+        && (Bottom || p.Y > Y - 1.5f) && (Top || p.Y < Y + Level.StoreyH - 1.5f);
+    public Vector3 Centre => new((X0 + X1) / 2, Y, (Z0 + Z1) / 2);
+}
+
+/// <summary>The storeys a building can have. The main floor (with the ways in and the vent) is always there.</summary>
+public enum Tier : byte { Basement, Main, Upstairs, Attic }
+
+/// <summary>A straight flight of stairs between one storey (Lower) and the next (Upper), standing in the middle of a room.
+/// It runs along X (or Z) between Lo and Hi, centred across on C, and climbs towards Hi (Dir +1) or Lo (Dir -1).</summary>
+public sealed class Flight
+{
+    public int Lower, Upper; public bool AlongX; public float Lo, Hi, C, Y0, Y1; public int Dir;
+    public const int Steps = 42; public const float Half = 2f, Tread = .38f;
+    public float Len => Hi - Lo;
+    /// <summary>The bottom and top ends of the flight, along its axis.</summary>
+    public float Bot => Dir > 0 ? Lo : Hi; public float End => Dir > 0 ? Hi : Lo;
+    public Vector3 P(float a, float y, float across = 0) => AlongX ? new(a, y, C + across) : new(C + across, y, a);
+    public float Along(Vector3 p) => AlongX ? p.X : p.Z;
+    public float Across(Vector3 p) => AlongX ? p.Z : p.X;
+    /// <summary>Height of the walking line at a point along it (flat beyond either end).</summary>
+    public float YAt(float a) => Y0 + Math.Clamp((a - Bot) * Dir / Len, 0, 1) * (Y1 - Y0);
+    /// <summary>Where to stand at the foot, and on the landing at the top.</summary>
+    public Vector3 Foot => P(Bot - Dir * 2.2f, Y0); public Vector3 Exit => P(End + Dir * 2.2f, Y1);
+    /// <summary>Somewhere part-way up (not at the foot or on the landing).</summary>
+    public bool On(Vector3 p) => Along(p) > Lo - .3f && Along(p) < Hi + .3f && MathF.Abs(Across(p) - C) < Half + .4f && p.Y > Y0 + .1f && p.Y < Y1 - .1f;
+    /// <summary>How far up it a point is, 0 at the bottom and 1 at the top.</summary>
+    public float T(Vector3 p) => Math.Clamp((Along(p) - Bot) * Dir / Len, 0, 1);
+    /// <summary>Walking points from one spot along it to another, every so often, on the walking line.</summary>
+    public IEnumerable<Vector3> Walk(float from, float to)
+    {
+        int n = Math.Max(1, (int)MathF.Ceiling(MathF.Abs(to - from) / 1.6f));
+        for (int i = 1; i <= n; i++) { float a = from + (to - from) * i / n; yield return P(a, YAt(a)); }
+    }
+    /// <summary>Nav cells at the foot and the top, per walking grid (vacuum, person, cat); -1 if there's no way on.</summary>
+    internal readonly int[] FootCell = { -1, -1, -1 }, ExitCell = { -1, -1, -1 };
 }
 
 /// <summary>A window or picture on one face of a wall: the stretch it covers and the height its bottom edge sits at. Nothing taller
 /// than that may stand in front of it. Pictures are only hung once the furniture is in (Draw), unless a room's feature piece
 /// claimed the spot (Off).</summary>
-public class View { public bool AlongX, Window, Off; public float Face, Inward, A0, A1, Y0; public Action? Draw; }
+public class View { public bool AlongX, Window, Off; public float Face, Inward, A0, A1, Y0; public Action? Draw; public int Floor; public float Base; }
 
 /// <summary>A gap cut through a wall. AlongX walls run along X and sit at z = At; the others sit at x = At.</summary>
 public record struct Hole(bool AlongX, float At, float A0, float A1, float Y0, float Y1);
@@ -78,8 +120,32 @@ public class Level
     public readonly List<Prim> Prims = new();
     public readonly List<Lamp> Lamps = new();
     public readonly List<Vector3> Spots = new();
-    public readonly List<(float x0, float z0, float x1, float z1)> Rugs = new();
+    /// <summary>Rugs and mats, with the height of the floor they lie on.</summary>
+    public readonly List<(float x0, float z0, float x1, float z1, float y)> Rugs = new();
+    /// <summary>Every room on every storey.</summary>
     public readonly List<Room> Rooms = new();
+    /// <summary>The storeys, lowest first. Each is StoreyH tall: WallH of room and a floor slab over it.</summary>
+    public readonly List<Storey> Storeys = new();
+    public const float StoreyH = 16;
+    /// <summary>The flights of stairs, one between each storey and the next.</summary>
+    public readonly List<Flight> Flights = new();
+    public Storey Main = null!;
+    public sealed class Storey
+    {
+        public Tier Kind; public float Y; public int Index; public bool Top, Bottom;
+        public readonly List<Room> Rooms = new();
+        internal List<Hole> Holes = new(), DecoHoles = new(), Doorways = new(), Opens = new();
+        internal List<Rect> Keep = new();
+        /// <summary>The stairwell cut through this storey's floor, over the flight up from the storey below.</summary>
+        public (float x0, float z0, float x1, float z1)? Well;
+        public string Name => Kind switch { Tier.Basement => "Basement", Tier.Upstairs => "Upstairs", Tier.Attic => "Attic", _ => "Ground floor" };
+    }
+    /// <summary>The storey a height belongs to: the highest one whose floor is no more than a step or so below it.</summary>
+    public int StoreyAt(float y) { for (int i = Storeys.Count - 1; i > 0; i--) if (Storeys[i].Y <= y + 1) return i; return 0; }
+    public float BaseAt(float y) => Storeys[StoreyAt(y)].Y;
+    /// <summary>Height above the floor of the storey it's on.</summary>
+    public float Above(Vector3 p) => p.Y - BaseAt(p.Y);
+    public Flight? FlightAt(Vector3 p) { foreach (var f in Flights) if (f.On(p)) return f; return null; }
     /// <summary>Ways in from the garden, for the HUD.</summary>
     public readonly List<(Vector3 Pos, string Name)> Entries = new();
     public Vector3 Vent, Dock, Start;
@@ -92,11 +158,12 @@ public class Level
     /// <summary>The ways in round the side and back: an open side window (on the wall at x = SideAt, facing out along SideOut)
     /// and a cat flap in the back door, or a loading-bay shutter left ajar at the museum.</summary>
     public float SideZ, SideAt, SideOut, BackX;
-    /// <summary>Floor kept clear inside a window you climb in through.</summary>
-    readonly List<Rect> entryKeep = new();
+    /// <summary>Floor kept clear inside a window you climb in through (and round the stairs): the storey being built's.</summary>
+    List<Rect> entryKeep = new();
     readonly Random rng;
     readonly List<Solid>[,] buckets;
     const float Bk = 4f; int stamp;
+    /// <summary>The vacuum's walking grid on the ground floor (each storey has its own, in vacNav).</summary>
     public readonly bool[,] Blocked; public readonly int Gw, Gd;
     public const float NavRadius = 1.2f;
     /// <summary>A second walking grid for the maid or guard: anything up to head height blocks them, so unlike the
@@ -108,13 +175,18 @@ public class Level
     /// slips through the cat flap or under the loading-bay shutter.</summary>
     public readonly bool[,] CatBlocked; public readonly int Cw, Cd;
     public const float CatRadius = .8f, CatLow = .45f, CatHigh = 1.4f;
+    readonly NavGrid vacNav, tallNav, catNav;
 
     int cols, rows;
     float[] cellX = Array.Empty<float>(), cellZ = Array.Empty<float>(), colX0 = Array.Empty<float>(), colX1 = Array.Empty<float>(), rowZ0 = Array.Empty<float>(), rowZ1 = Array.Empty<float>();
-    readonly List<Hole> holes = new(), decoHoles = new(), doorways = new(), opens = new();
+    /// <summary>The walls' openings on the storey being built.</summary>
+    List<Hole> holes = new(), decoHoles = new(), doorways = new(), opens = new();
+    /// <summary>The storey being built.</summary>
+    Storey cur = null!;
+    void Use(Storey s) { cur = s; holes = s.Holes; decoHoles = s.DecoHoles; doorways = s.Doorways; opens = s.Opens; entryKeep = s.Keep; }
     public readonly List<View> Views = new();
-    /// <summary>Everything that stands against a wall: its footprint and how tall it is, for the self-test.</summary>
-    public readonly List<(float X0, float Z0, float X1, float Z1, float Top)> Standing = new();
+    /// <summary>Everything that stands against a wall: its footprint, how tall it is and the floor it stands on, for the self-test.</summary>
+    public readonly List<(float X0, float Z0, float X1, float Z1, float Top, float Base)> Standing = new();
     /// <summary>How far out from the wall counts as standing in front of a window or picture. Wall pieces all reach into it;
     /// centre groupings keep 3.4 clear of the walls, so they never do.</summary>
     public const float ViewDepth = 3.3f;
@@ -155,7 +227,7 @@ public class Level
     /// <summary>The vault doorway, and which end the door hangs from (+1: the A1 end).</summary>
     Hole? vaultDoor; int vaultHinge;
     /// <summary>The middle of the vault doorway, on the floor (zero if there's no vault).</summary>
-    public Vector3 VaultDoorAt => vaultDoor is Hole h ? new((h.A0 + h.A1) / 2, 0, h.At) : default;
+    public Vector3 VaultDoorAt => vaultDoor is Hole h ? new((h.A0 + h.A1) / 2, Vault?.Y ?? 0, h.At) : default;
     const Piece Pi = Piece.Plinth, St = Piece.Statue, Ar = Piece.Armour, Be = Piece.Bench;
     /// <summary>Galleries for museum nights. Paper is the wall paint, Floor the darker of the two marble tiles.</summary>
     static readonly Theme[] MuseumThemes =
@@ -189,6 +261,83 @@ public class Level
             Centre.Table, new[] { Sk }, Tiles: true, Musts: new[] { Piece.Sink }),
     };
 
+    // ---- the other storeys -------------------------------------------------------------------
+    const Piece Wr = Piece.WineRack, Tk = Piece.Trunk;
+    /// <summary>Below stairs: limewashed stone, flagged floors and no windows.</summary>
+    static readonly Theme[] CellarThemes =
+    {
+        new("Cellar", 0x5A5650FF, 0x625E58FF, 0x3E3A36FF, 0x8A8478FF, 0x4A4640FF, null, new[] { Cr, Cr, Wd, Bc }, Centre.Crates, new[] { Cr, Tk }),
+        new("Wine Cellar", 0x4E4640FF, 0x564E48FF, 0x3A302AFF, 0x8A7458FF, 0x4A4038FF, Wr, new[] { Wr, Wr, Cb, Wr }, Centre.Table, new[] { Cr }),
+        new("Laundry", 0x5E6A6AFF, 0x667272FF, 0x3E4646FF, 0xC8C8C0FF, 0x4A5050FF, null, new[] { Cb, Wd, Cr, Cb }, Centre.Table, new[] { Pl }),
+        new("Boiler Room", 0x4E4A46FF, 0x56524EFF, 0x34302CFF, 0x8A6A4AFF, 0x3E3A36FF, null, new[] { Cr, Cb, Bc }, Centre.Crates, new[] { Cr }),
+        new("Games Room", 0x3A4A3EFF, 0x425446FF, 0x34281EFF, 0xA88848FF, 0x4A4038FF, null, new[] { Bc, Cb, Ac, Ck }, Centre.Billiard, new[] { Fl }),
+        new("Hobby Room", 0x54504AFF, 0x5C5852FF, 0x3A342EFF, 0xA08A60FF, 0x48443EFF, null, new[] { Tb, Cb, Cr, Bc }, Centre.Desk, new[] { Fl, Cr }),
+    };
+    static readonly Theme[] MuseumCellarThemes =
+    {
+        new("Archives", 0x4A4A44FF, 0x4A4A44FF, 0x2E2E2AFF, 0xA09A80FF, 0x4A4842FF, null, new[] { Bc, Bc, Cb, Bc }, Centre.Desk, new[] { Cr }),
+        new("Basement Store", 0x54524CFF, 0x54524CFF, 0x34322EFF, 0x8A8478FF, 0x46443EFF, null, new[] { Cr, Cr, Cb, Cr }, Centre.Crates, new[] { Cr, Pi }),
+        new("Conservation Lab", 0x5A6064FF, 0x5A6064FF, 0x383C40FF, 0xC8C8C0FF, 0x4E5256FF, null, new[] { Tb, Cb, Bc }, Centre.Table, new[] { Pi }),
+        new("Packing Room", 0x5E5444FF, 0x5E5444FF, 0x3A3226FF, 0x9A8458FF, 0x4E463AFF, null, new[] { Cr, Cr, Tb }, Centre.Crates, new[] { Cr }),
+        new("Plaster Casts", 0x6A6A66FF, 0x6A6A66FF, 0x3E3E3AFF, 0xD0D0C8FF, 0x56564FFF, null, new[] { St, Pi, St }, Centre.Plinths, new[] { Pi }),
+    };
+    static readonly Theme[] WorkshopCellarThemes =
+    {
+        new("Coal Cellar", 0x4A4642FF, 0x524E4AFF, 0x302C28FF, 0x6A5A4AFF, 0x3A3632FF, null, new[] { Cr, Cr, Wd }, Centre.Crates, new[] { Sk, Cr }),
+        new("Toy Store", 0x5A4E44FF, 0x62564CFF, 0x3A3028FF, 0xD8B070FF, 0x4A4038FF, null, new[] { Ts, Ts, Cr, Ts }, Centre.Presents, new[] { Pr, Cr }),
+        new("Ribbon Store", 0x5A4A50FF, 0x625258FF, 0x3A2E32FF, 0xE0C070FF, 0x4A3E40FF, null, new[] { Ts, Cb, Pr }, Centre.Presents, new[] { Pr, Sk }),
+        new("Feed Store", 0x56503EFF, 0x5E5846FF, 0x3A3426FF, 0x9A8458FF, 0x48422EFF, null, new[] { Cr, Cr, Cb }, Centre.Crates, new[] { Sk }),
+        new("Cookie Pantry", 0x5E5446FF, 0x665C4EFF, 0x3E3428FF, 0xE8D8B0FF, 0x4E443AFF, null, new[] { Cb, Bc, Cr }, Centre.Table, new[] { Sk }),
+    };
+    /// <summary>Up the stairs: bedrooms and quieter rooms.</summary>
+    static readonly Theme[] UpstairsThemes =
+    {
+        new("Master Bedroom", 0x5A4058FF, 0x664A64FF, 0x45303AFF, 0xC8A870FF, 0x7A5640FF, Bd, new[] { Wd, Cb, Ac, Tb }, Centre.None, new[] { Fl, Pl }),
+        new("Guest Bedroom", 0x4A5A6AFF, 0x546676FF, 0x3A3A48FF, 0xC0A070FF, 0x765440FF, Bd, new[] { Wd, Cb, Ac }, Centre.None, new[] { Fl, Pl }),
+        new("Dressing Room", 0x6A4A4AFF, 0x765454FF, 0x45302EFF, 0xC8A070FF, 0x704A38FF, null, new[] { Wd, Wd, Cb, Wd }, Centre.None, new[] { Pl, Fl }),
+        new("Landing", 0x5A5A48FF, 0x666652FF, 0x3E3A2EFF, 0xB09A6AFF, 0x6E4E38FF, null, new[] { Bc, Ck, Cb, Ac }, Centre.Table, new[] { Pl }),
+        new("Sewing Room", 0x6A5A6AFF, 0x766676FF, 0x463A46FF, 0xD0B890FF, 0x7A5A42FF, null, new[] { Cb, Bc, Wd }, Centre.Table, new[] { Ch, Pl }),
+        new("Children's Room", 0x5A7A6AFF, 0x668676FF, 0x4A4A40FF, 0xE0C890FF, 0x7E5A42FF, Bd, new[] { Cr, Wd, Bc, Ac }, Centre.None, new[] { Pl }),
+    };
+    static readonly Theme[] WorkshopUpstairsThemes =
+    {
+        new("Santa's Bedroom", 0x6A2A30FF, 0x76343AFF, 0x45282AFF, 0xE0C070FF, 0x6E4A34FF, Bd, new[] { Wd, Cb, Ac, Bc }, Centre.None, new[] { Fl, Sk }),
+        new("Elf Dormitory", 0x4A6A5AFF, 0x56766AFF, 0x3A3A2EFF, 0xE8D8B0FF, 0x7A5640FF, Bd, new[] { Wd, Tb, Ts }, Centre.None, new[] { Sk, Pl }),
+        new("Naughty List Office", 0x3E4A6AFF, 0x485576FF, 0x3A2E2AFF, 0xD8C890FF, 0x6E4A34FF, null, new[] { Bc, Bc, Cb, Ck }, Centre.Desk, new[] { Sk }),
+        new("Stocking Room", 0x7A3A3AFF, 0x864444FF, 0x4A3020FF, 0xE8D8B0FF, 0x8A5A34FF, Wb, new[] { Wb, Ts, Cb }, Centre.Table, new[] { Pr, Sk }),
+        new("Tack Room", 0x5A4A36FF, 0x665440FF, 0x3A2E20FF, 0xC8A060FF, 0x6A4A30FF, null, new[] { Cb, Cr, Wd }, Centre.Crates, new[] { Sk }),
+    };
+    /// <summary>Under the roof: bare boards, rafters, trunks and everything nobody wanted downstairs.</summary>
+    static readonly Theme[] AtticThemes =
+    {
+        new("Attic", 0x6A5A46FF, 0x74644EFF, 0x4A3C2CFF, 0x8E7454FF, 0x6A5038FF, null, new[] { Cr, Tk, Wd, Cr }, Centre.Crates, new[] { Cr, Tk }),
+        new("Box Room", 0x645E50FF, 0x6E6858FF, 0x463E30FF, 0x8A7A5AFF, 0x625040FF, null, new[] { Cr, Cr, Tk, Bc }, Centre.Crates, new[] { Tk }),
+        new("Lumber Room", 0x5E5648FF, 0x686050FF, 0x423A2CFF, 0x8A7454FF, 0x5E4A36FF, null, new[] { Wd, Cb, Tk, Ck }, Centre.Table, new[] { Ch, Cr }),
+        new("Old Nursery", 0x6A6E70FF, 0x74787AFF, 0x4A4648FF, 0xC8B890FF, 0x6A5040FF, null, new[] { Tk, Wd, Cr }, Centre.None, new[] { Rh, Tk }),
+        new("Trunk Room", 0x625646FF, 0x6C604EFF, 0x44382AFF, 0x9A8058FF, 0x604A36FF, null, new[] { Tk, Tk, Wd, Tk }, Centre.None, new[] { Tk, Cr }),
+    };
+    static readonly Theme[] WorkshopAtticThemes =
+    {
+        new("Toy Loft", 0x6A4E3AFF, 0x745844FF, 0x4A3828FF, 0xE0C070FF, 0x6A4A34FF, null, new[] { Ts, Tk, Ts, Cr }, Centre.Presents, new[] { Rh, Pr }),
+        new("Sleigh Loft", 0x5E5446FF, 0x685E50FF, 0x423A2CFF, 0xC8A060FF, 0x5E4A36FF, null, new[] { Cr, Tk, Wd }, Centre.Crates, new[] { Sk, Cr }),
+        new("Bauble Attic", 0x5A4A5EFF, 0x645468FF, 0x3E3242FF, 0xE0C890FF, 0x5E4838FF, null, new[] { Tk, Ts, Cb }, Centre.None, new[] { Pr, Tk }),
+        new("Paper Loft", 0x6A5A3EFF, 0x746448FF, 0x4A3E2AFF, 0xE8D8B0FF, 0x624C34FF, null, new[] { Ts, Pr, Tk }, Centre.Presents, new[] { Pr, Sk }),
+    };
+    Theme[] ThemesFor(Tier t) => (t, Site) switch
+    {
+        (Tier.Basement, Site.Museum) => MuseumCellarThemes,
+        (Tier.Basement, Site.Workshop) => WorkshopCellarThemes,
+        (Tier.Basement, _) => CellarThemes,
+        (Tier.Upstairs, Site.Museum) => MuseumThemes[1..],
+        (Tier.Upstairs, Site.Workshop) => WorkshopUpstairsThemes,
+        (Tier.Upstairs, _) => UpstairsThemes,
+        (Tier.Attic, Site.Workshop) => WorkshopAtticThemes,
+        (Tier.Attic, _) => AtticThemes,
+        (_, Site.Museum) => MuseumThemes,
+        (_, Site.Workshop) => WorkshopThemes,
+        _ => Themes,
+    };
+
     /// <summary>Which building tonight's heist is in (the museum and the workshop are picked after the night).</summary>
     public readonly Site Site;
     public bool Museum => Site == Site.Museum;
@@ -207,12 +356,24 @@ public class Level
     {
         rng = new Random(seed); Site = site;
         Layout(night);
+        // Each other storey is built at floor level, as if it were the only one, then lifted (or sunk) into place: the
+        // ground floor goes last, so nothing of theirs is in the way while it's furnished.
+        foreach (var s in Storeys.Where(s => s != Main))
+        {
+            Use(s); var m = Mark();
+            BuildHouse();
+            BuildFurniture();
+            foreach (var v in Views.Skip(m.V)) if (!v.Off) v.Draw?.Invoke();
+            Shift(s, m);
+        }
+        Use(Main); var mm = Mark();
         BuildHouse();
         if (Museum) BuildMuseumFront(); else BuildFront();
         BuildGrounds();
+        foreach (var s in Storeys.Where(s => s.Y > 0)) UpperFacade(s);
         BuildFurniture();
         PlaceBin();
-        foreach (var v in Views) if (!v.Off) v.Draw?.Invoke(); // pictures go up where nothing ended up in front of them
+        foreach (var v in Views.Skip(mm.V)) if (!v.Off) v.Draw?.Invoke(); // pictures go up where nothing ended up in front of them
         buckets = new List<Solid>[(int)((MaxX - MinX) / Bk) + 3, (int)((D - MinZ) / Bk) + 3];
         for (int i = 0; i < buckets.GetLength(0); i++) for (int j = 0; j < buckets.GetLength(1); j++) buckets[i, j] = new();
         foreach (var s in Solids)
@@ -220,30 +381,94 @@ public class Level
             BRange(s.B, out int a, out int b, out int c, out int d);
             for (int i = a; i <= b; i++) for (int j = c; j <= d; j++) buckets[i, j].Add(s);
         }
-        Gw = (int)W; Gd = (int)D; Blocked = new bool[Gw, Gd];
-        for (int x = 0; x < Gw; x++) for (int z = 0; z < Gd; z++)
+        Gw = (int)W; Gd = (int)D; Cw = (int)(MaxX - MinX); Cd = (int)(D - MinZ);
+        vacNav = new NavGrid(Gw, Gd, 0, 0, Storeys.Count, 0); tallNav = new NavGrid(Gw, Gd, 0, 0, Storeys.Count, 1); catNav = new NavGrid(Cw, Cd, MinX, MinZ, Storeys.Count, 2);
+        foreach (var s in Storeys)
         {
-            var p = new Vector3(x + .5f, 0, z + .5f);
-            var b = new Box(p + new Vector3(-NavRadius, .12f, -NavRadius), p + new Vector3(NavRadius, Vacuum.Top + .04f, NavRadius)); // it slips under anything standing higher than its lid
-            // The vacuum stays indoors.
-            Blocked[x, z] = p.Z > HouseD || Any(b) || Vector2.Distance(new(p.X, p.Z), new(Vent.X, Vent.Z)) < 2.9f;
+            int f = s.Index; float y = s.Y; bool main = s == Main; var well = s.Well ?? (1e9f, 1e9f, -1e9f, -1e9f);
+            // No floor here on this storey: outside the walls (off the ground floor), or over the stairwell.
+            bool Off(Vector3 p, float pad) => (!main && (p.X < 0 || p.Z < 0 || p.X > W || p.Z > HouseD))
+                || (p.X > well.x0 - pad && p.X < well.x1 + pad && p.Z > well.z0 - pad && p.Z < well.z1 + pad);
+            var vb = vacNav.B[f];
+            for (int x = 0; x < Gw; x++) for (int z = 0; z < Gd; z++)
+            {
+                var p = new Vector3(x + .5f, y, z + .5f);
+                var b = new Box(p + new Vector3(-NavRadius, .12f, -NavRadius), p + new Vector3(NavRadius, Vacuum.Top + .04f, NavRadius)); // it slips under anything standing higher than its lid
+                // The vacuum stays indoors.
+                vb[x, z] = p.Z > HouseD || Off(p, NavRadius) || Any(b) || (main && Vector2.Distance(new(p.X, p.Z), new(Vent.X, Vent.Z)) < 2.9f);
+            }
+            FillPockets(vb, 60);
+            var tb = tallNav.B[f];
+            for (int x = 0; x < Gw; x++) for (int z = 0; z < Gd; z++)
+            {
+                var p = new Vector3(x + .5f, y, z + .5f);
+                tb[x, z] = vb[x, z] || Any(new Box(p + new Vector3(-TallRadius, .12f, -TallRadius), p + new Vector3(TallRadius, TallHeight, TallRadius)));
+            }
+            var cb = catNav.B[f];
+            for (int x = 0; x < Cw; x++) for (int z = 0; z < Cd; z++)
+            {
+                var p = new Vector3(MinX + x + .5f, y, MinZ + z + .5f);
+                cb[x, z] = Off(p, CatRadius) || Any(new Box(p + new Vector3(-CatRadius, CatLow, -CatRadius), p + new Vector3(CatRadius, CatHigh, CatRadius)));
+            }
         }
-        FillPockets(60);
-        TallBlocked = new bool[Gw, Gd];
-        for (int x = 0; x < Gw; x++) for (int z = 0; z < Gd; z++)
-        {
-            var p = new Vector3(x + .5f, 0, z + .5f);
-            TallBlocked[x, z] = Blocked[x, z] || Any(new Box(p + new Vector3(-TallRadius, .12f, -TallRadius), p + new Vector3(TallRadius, TallHeight, TallRadius)));
-        }
-        Cw = (int)(MaxX - MinX); Cd = (int)(D - MinZ); CatBlocked = new bool[Cw, Cd];
-        for (int x = 0; x < Cw; x++) for (int z = 0; z < Cd; z++)
-        {
-            var p = new Vector3(MinX + x + .5f, 0, MinZ + z + .5f);
-            CatBlocked[x, z] = Any(new Box(p + new Vector3(-CatRadius, CatLow, -CatRadius), p + new Vector3(CatRadius, CatHigh, CatRadius)));
-        }
-        var home = Rooms.Count > 1 ? Rooms.Where(r => r != VentRoom).ElementAt(rng.Next(Rooms.Count - 1)) : VentRoom;
+        Blocked = vacNav.B[Main.Index]; TallBlocked = tallNav.B[Main.Index]; CatBlocked = catNav.B[Main.Index];
+        // Where each walking grid gets on and off each flight: the nearest open floor at its foot and on the landing at
+        // its top (on the right side of the flight, not round the side of the stairwell).
+        foreach (var fl in Flights)
+            foreach (var g in new[] { vacNav, tallNav, catNav })
+            {
+                fl.FootCell[g.Kind] = g.Near(fl.Lower, fl.Foot, 3.5f, c => (fl.Along(c) - fl.Bot) * fl.Dir < -.4f);
+                fl.ExitCell[g.Kind] = g.Near(fl.Upper, fl.Exit, 3.5f, c => (fl.Along(c) - fl.End) * fl.Dir > .4f);
+            }
+        var home = Main.Rooms.Count > 1 ? Main.Rooms.Where(r => r != VentRoom).ElementAt(rng.Next(Main.Rooms.Count - 1)) : VentRoom;
         var corners = new[] { new Vector3(home.X0 + 2.2f, 0, home.Z0 + 2.2f), new Vector3(home.X1 - 2.2f, 0, home.Z0 + 2.2f), new Vector3(home.X0 + 2.2f, 0, home.Z1 - 2.2f), new Vector3(home.X1 - 2.2f, 0, home.Z1 - 2.2f) };
         Dock = NearestFree(corners.OrderByDescending(c => Vector3.Distance(c, Vent)).First());
+    }
+
+    /// <summary>How long each list was before a storey was built, so what it added can be lifted into place.</summary>
+    record struct Marks(int P, int S, int Sp, int L, int R, int V, int St);
+    Marks Mark() => new(Prims.Count, Solids.Count, Spots.Count, Lamps.Count, Rugs.Count, Views.Count, Standing.Count);
+    void Shift(Storey s, Marks m)
+    {
+        float dy = s.Y; var d = new Vector3(0, dy, 0);
+        foreach (var r in s.Rooms) r.Y = dy;
+        for (int i = m.V; i < Views.Count; i++) Views[i].Base = dy;
+        for (int i = m.St; i < Standing.Count; i++) { var t = Standing[i]; t.Base = dy; Standing[i] = t; }
+        if (dy == 0) return;
+        for (int i = m.P; i < Prims.Count; i++) { var p = Prims[i]; p.C += d; Prims[i] = p; }
+        for (int i = m.S; i < Solids.Count; i++) Solids[i].B = new Box(Solids[i].B.Min + d, Solids[i].B.Max + d);
+        for (int i = m.Sp; i < Spots.Count; i++) Spots[i] += d;
+        for (int i = m.L; i < Lamps.Count; i++) { var l = Lamps[i]; l.Pos += d; Lamps[i] = l; }
+        for (int i = m.R; i < Rugs.Count; i++) { var r = Rugs[i]; r.y += dy; Rugs[i] = r; }
+    }
+
+    /// <summary>A walking grid: one layer of 1x1 cells per storey, true where something's in the way.</summary>
+    sealed class NavGrid
+    {
+        public readonly int W, D, Kind; public readonly float X0, Z0; public readonly bool[][,] B;
+        public NavGrid(int w, int d, float x0, float z0, int floors, int kind)
+        { W = w; D = d; X0 = x0; Z0 = z0; Kind = kind; B = new bool[floors][,]; for (int i = 0; i < floors; i++) B[i] = new bool[w, d]; }
+        public bool Free(int f, int x, int z) => x >= 0 && z >= 0 && x < W && z < D && !B[f][x, z];
+        public int Ix(int f, int x, int z) => (f * D + z) * W + x;
+        public Vector3 At(int i, Level l) { int f = i / (W * D), r = i % (W * D); return new(X0 + r % W + .5f, l.Storeys[f].Y, Z0 + r / W + .5f); }
+        public int X(float x) => (int)MathF.Floor(x - X0); public int Z(float z) => (int)MathF.Floor(z - Z0);
+        /// <summary>The free cell nearest a point on a storey, searched in rings outwards (within max, if given; -1 if none).</summary>
+        public int Near(int f, Vector3 p, float max = 1e9f, Func<Vector3, bool>? ok = null)
+        {
+            int cx = X(p.X), cz = Z(p.Z), lim = (int)MathF.Min(max + 1, W + D + Math.Abs(cx) + Math.Abs(cz));
+            for (int r = 0; r <= lim; r++)
+            {
+                float best = 1e9f; int res = -1;
+                for (int x = cx - r; x <= cx + r; x++) for (int z = cz - r; z <= cz + r; z++)
+                {
+                    if (Math.Max(Math.Abs(x - cx), Math.Abs(z - cz)) != r || !Free(f, x, z)) continue;
+                    var c = new Vector3(X0 + x + .5f, p.Y, Z0 + z + .5f); float dd = Vector2.DistanceSquared(new(c.X, c.Z), new(p.X, p.Z));
+                    if (dd < best && dd <= max * max && (ok == null || ok(c))) { best = dd; res = Ix(f, x, z); }
+                }
+                if (res >= 0) return res;
+            }
+            return -1;
+        }
     }
 
     float R(float a, float b) => a + (float)rng.NextDouble() * (b - a);
@@ -285,6 +510,36 @@ public class Level
             int c = Array.FindIndex(cw, v => v > 2); if (c >= 0) { cw[c]--; continue; }
             int r = Array.FindIndex(rd, v => v > 2); if (r < 0) break; rd[r]--;
         }
+
+        // One to three storeys: the ground floor (with the ways in and the vent), and maybe a basement, an upstairs or an
+        // attic. Every storey has the same plan, so the walls stack, and each is smaller the more there are: the whole
+        // building ends up only a little bigger than a single storey would have been.
+        int n = 1 + rng.Next(3);
+        var kinds = n switch
+        {
+            1 => new[] { Tier.Main },
+            2 => Pick(new[] { new[] { Tier.Basement, Tier.Main }, new[] { Tier.Main, Tier.Upstairs }, new[] { Tier.Main, Tier.Attic } }),
+            _ => Pick(new[] { new[] { Tier.Basement, Tier.Main, Tier.Upstairs }, new[] { Tier.Main, Tier.Upstairs, Tier.Attic }, new[] { Tier.Basement, Tier.Main, Tier.Attic } }),
+        };
+        float fy = kinds[0] == Tier.Basement ? -StoreyH : 0;
+        foreach (var k in kinds) { Storeys.Add(new Storey { Kind = k, Y = fy, Index = Storeys.Count }); fy += StoreyH; }
+        Storeys[0].Bottom = true; Storeys[^1].Top = true; Main = Storeys.First(s => s.Kind == Tier.Main);
+        if (n > 1)
+        {
+            int target = (int)(cw.Sum() * rd.Sum() * (n == 2 ? .6f : .42f)), minCols = Site == Site.House || n == 3 ? 3 : 2;
+            // Fewer rooms a floor first (so there are about as many rooms in all as one storey would have had), and only
+            // then smaller ones.
+            while (cw.Sum() * rd.Sum() > target)
+            {
+                if (cols > minCols && (cw.Sum() - cw[^1]) * rd.Sum() >= target * .85f) { cols--; cw = cw[..cols]; continue; }
+                if (rows > 2 && cw.Sum() * (rd.Sum() - rd[^1]) >= target * .85f) { rows--; rd = rd[..rows]; continue; }
+                int c = Array.IndexOf(cw, cw.Max()); if (cw[c] > 2) { cw[c]--; continue; }
+                int r = Array.IndexOf(rd, rd.Max()); if (rd[r] > 2) { rd[r]--; continue; }
+                if (cols > minCols) { cols--; cw = cw[..cols]; continue; }
+                if (rows > 2) { rows--; rd = rd[..rows]; continue; }
+                break;
+            }
+        }
         Nx = cw.Sum(); Nz = rd.Sum();
 
         cellX = new float[Nx]; var colOf = new int[Nx]; colX0 = new float[cols]; colX1 = new float[cols];
@@ -307,53 +562,68 @@ public class Level
         HouseD = z + Margin; D = HouseD + 1 + Garden;
 
         // A museum always opens onto its entrance hall, behind the staff door.
-        var themes = (Site switch { Site.Museum => MuseumThemes, Site.Workshop => WorkshopThemes, _ => Themes }).OrderBy(_ => rng.Next()).ToList();
         int hallCol = rng.Next(cols);
-        if (Museum) { var hall = MuseumThemes[0]; themes.Remove(hall); themes.Insert((rows - 1) * cols + hallCol < themes.Count ? (rows - 1) * cols + hallCol : 0, hall); }
-        // Santa's workshop always has its tree.
-        if (Workshop) { var tree = WorkshopThemes.First(t => t.Centre == Centre.Tree); themes.Remove(tree); themes.Insert(rng.Next(Math.Min(rows * cols, themes.Count)), tree); }
-        for (int r = 0; r < rows; r++) for (int c = 0; c < cols; c++)
+        foreach (var s in Storeys)
         {
-            // Past one of each, rooms repeat ("Small ..."); a workshop has only the one tree and one kitchen.
-            var again = Workshop ? themes.Where(q => q.Centre != Centre.Tree && !q.Tiles).ToList() : themes;
-            var t = Rooms.Count < themes.Count ? themes[Rooms.Count] : again[(Rooms.Count - themes.Count) % again.Count];
-            Rooms.Add(new Room
+            var themes = ThemesFor(s.Kind).OrderBy(_ => rng.Next()).ToList();
+            if (s == Main && Museum) { var hall = MuseumThemes[0]; themes.Remove(hall); themes.Insert((rows - 1) * cols + hallCol < themes.Count ? (rows - 1) * cols + hallCol : 0, hall); }
+            // Santa's workshop always has its tree.
+            if (s == Main && Workshop) { var tree = WorkshopThemes.First(t => t.Centre == Centre.Tree); themes.Remove(tree); themes.Insert(rng.Next(Math.Min(rows * cols, themes.Count)), tree); }
+            // Past one of each, rooms repeat; a workshop has only the one tree and one kitchen.
+            var again = themes.Where(q => q.Centre != Centre.Tree && !q.Tiles).ToList();
+            for (int r = 0; r < rows; r++) for (int c = 0; c < cols; c++)
             {
-                T = t, Name = Rooms.Count < themes.Count ? t.Name : (Museum ? "East " : "Small ") + t.Name, Col = c, Row = r, Front = r == rows - 1,
-                X0 = c == 0 ? 0 : ColStart(c) + Tw, X1 = c == cols - 1 ? W : ColEnd(c) - Tw,
-                Z0 = r == 0 ? 0 : RowStart(r) + Tw, Z1 = r == rows - 1 ? HouseD : RowEnd(r) - Tw,
-                Xi = Enumerable.Range(0, Nx).Where(q => colOf[q] == c).ToArray(), Zi = Enumerable.Range(0, Nz).Where(q => rowOf[q] == r).ToArray(),
-            });
+                int k = s.Rooms.Count; var t = k < themes.Count ? themes[k] : again[(k - themes.Count) % again.Count];
+                var room = new Room
+                {
+                    T = t, Col = c, Row = r, Front = r == rows - 1, Floor = s.Index, Bottom = s.Bottom, Top = s.Top,
+                    X0 = c == 0 ? 0 : ColStart(c) + Tw, X1 = c == cols - 1 ? W : ColEnd(c) - Tw,
+                    Z0 = r == 0 ? 0 : RowStart(r) + Tw, Z1 = r == rows - 1 ? HouseD : RowEnd(r) - Tw,
+                    Xi = Enumerable.Range(0, Nx).Where(q => colOf[q] == c).ToArray(), Zi = Enumerable.Range(0, Nz).Where(q => rowOf[q] == r).ToArray(),
+                };
+                s.Rooms.Add(room); Rooms.Add(room);
+            }
         }
 
-        // A house's kitchen goes at the back, and its bathroom in another back (or middle) room, never on the street front,
-        // next to a bedroom where it can be. Its door opens into that bedroom.
-        Room At(int c, int r) => Rooms[r * cols + c];
-        IEnumerable<Room> Next(Room a) => Rooms.Where(b => Math.Abs(b.Col - a.Col) + Math.Abs(b.Row - a.Row) == 1);
+        // A house's kitchen goes at the back of the ground floor, and its bathroom (upstairs, if there is one) in another
+        // back (or middle) room, never on the street front, next to a bedroom where it can be. Its door opens into that bedroom.
+        Room At(Storey s, int c, int r) => s.Rooms[r * cols + c];
+        IEnumerable<Room> Next(Room a) => Storeys[a.Floor].Rooms.Where(b => Math.Abs(b.Col - a.Col) + Math.Abs(b.Row - a.Row) == 1);
         Room? bathDoor = null, vaultFront = null;
         if (Museum)
-        {   // the vault: a back gallery, opening only into the gallery in front of it
-            var back = Rooms.Where(r => r.Row == 0).ToList();
-            Vault = back[rng.Next(back.Count)]; vaultFront = At(Vault.Col, 1);
-            Vault.T = VaultTheme; Vault.Name = "Vault";
+        {   // the vault: a back gallery (in the basement, if there is one), opening only into the gallery in front of it
+            var vs = Storeys.FirstOrDefault(s => s.Kind == Tier.Basement) ?? Main;
+            var back = vs.Rooms.Where(r => r.Row == 0).ToList();
+            Vault = back[rng.Next(back.Count)]; vaultFront = At(vs, Vault.Col, 1);
+            Vault.T = VaultTheme;
         }
         if (Site == Site.House)
         {
-            var back = Rooms.Where(r => r.Row == 0).ToList();
+            var back = Main.Rooms.Where(r => r.Row == 0).ToList();
             Kitchen = back[rng.Next(back.Count)];
-            var baths = Rooms.Where(r => r != Kitchen && !r.Front).ToList();
+            var bs = Storeys.FirstOrDefault(s => s.Kind == Tier.Upstairs) ?? Main;
+            var baths = bs.Rooms.Where(r => r != Kitchen && !r.Front).ToList();
             var apart = baths.Where(r => !Next(r).Contains(Kitchen)).ToList(); if (apart.Count > 0) baths = apart; // not beside the kitchen if there's a choice
             Bathroom = baths[rng.Next(baths.Count)];
             var doors = Next(Bathroom).Where(r => r != Kitchen).ToList(); if (doors.Count == 0) doors = Next(Bathroom).ToList();
             bathDoor = doors.FirstOrDefault(r => r.T.Feature == Piece.Bed) ?? doors[rng.Next(doors.Count)];
             if (bathDoor.T.Feature != Piece.Bed)
-            {   // make that room a bedroom: swap themes with a bedroom elsewhere, or turn it into one
-                var bed = Rooms.FirstOrDefault(r => r.T.Name == "Bedroom" && r != Kitchen && r != Bathroom);
+            {   // make that room a bedroom: swap themes with a bedroom elsewhere on that floor, or turn it into one
+                var bed = bs.Rooms.FirstOrDefault(r => r.T.Feature == Piece.Bed && r != Kitchen && r != Bathroom && r != bathDoor);
                 if (bed != null) (bed.T, bathDoor.T) = (bathDoor.T, bed.T); else bathDoor.T = Themes.First(t => t.Name == "Bedroom");
             }
             Kitchen.T = KitchenTheme; Bathroom.T = BathTheme;
-            // Names again: a second room of the same kind is the "Small" one.
-            var seen = new HashSet<Theme>(); foreach (var r in Rooms) r.Name = seen.Add(r.T) ? r.T.Name : "Small " + r.T.Name;
+        }
+        // Names: the first of a kind keeps its name; another on the ground floor is the "Small" one (the "East" gallery),
+        // and on another storey it's named for its floor.
+        var names = new HashSet<string>();
+        foreach (var r in Rooms.OrderBy(r => r.Floor == Main.Index ? 0 : 1).ThenBy(r => r.Row * cols + r.Col))
+        {
+            var s = Storeys[r.Floor];
+            string pre = s == Main ? (Museum ? "East " : "Small ") : s.Kind switch { Tier.Basement => "Basement ", Tier.Attic => "Attic ", _ => Museum ? "Upper " : "Upstairs " };
+            string name = r == Vault ? "Vault" : r.T.Name;
+            if (!names.Add(name)) { name = pre + r.T.Name; for (int k = 2; !names.Add(name); k++) name = $"{pre}{r.T.Name} {k}"; }
+            r.Name = name;
         }
         // Open plan: every shared wall is knocked through, made a wide archway, or (sometimes) keeps a doorway lined up with an
         // aisle. Not the kitchen or bathroom: the kitchen has a door into each room beside it, and the bathroom has just the one.
@@ -364,11 +634,17 @@ public class Level
             if (a == Kitchen || b == Kitchen) { Doorway(alongX, at, door - 2.4f, door + 2.4f, 9); return; }
             Opening(alongX, at, s, e, door);
         }
-        for (int c = 1; c < cols; c++) for (int r = 0; r < rows; r++) Join(At(c - 1, r), At(c, r), false, ColStart(c), RowStart(r), RowEnd(r), rowZ0[r] + rng.Next(1, rd[r]) * Cell);
-        for (int r = 1; r < rows; r++) for (int c = 0; c < cols; c++) Join(At(c, r - 1), At(c, r), true, RowStart(r), ColStart(c), ColEnd(c), colX0[c] + rng.Next(1, cw[c]) * Cell);
+        foreach (var s in Storeys)
+        {
+            Use(s);
+            for (int c = 1; c < cols; c++) for (int r = 0; r < rows; r++) Join(At(s, c - 1, r), At(s, c, r), false, ColStart(c), RowStart(r), RowEnd(r), rowZ0[r] + rng.Next(1, rd[r]) * Cell);
+            for (int r = 1; r < rows; r++) for (int c = 0; c < cols; c++) Join(At(s, c, r - 1), At(s, c, r), true, RowStart(r), ColStart(c), ColEnd(c), colX0[c] + rng.Next(1, cw[c]) * Cell);
+        }
+        Use(Main);
+        var Rooms0 = Main.Rooms;
 
         // Two ways in from the garden: a letterbox in the front door and an open window in another front room.
-        var front = Rooms.Where(r => r.Front).OrderBy(r => Museum && r.Col == hallCol ? -1 : rng.Next()).ToList();
+        var front = Rooms0.Where(r => r.Front).OrderBy(r => Museum && r.Col == hallCol ? -1 : rng.Next()).ToList();
         EntryRoom = front[0]; DoorX = colX0[EntryRoom.Col] + rng.Next(1, cw[EntryRoom.Col]) * Cell;
         var wr = front[1]; WindowX = colX0[wr.Col] + rng.Next(1, cw[wr.Col]) * Cell;
         float fz = HouseD + .5f;
@@ -377,14 +653,14 @@ public class Level
         Entries.Add((new(DoorX, 4.6f, HouseD + 1.2f), Site switch { Site.Museum => "MAIL SLOT", Site.Workshop => "LETTER SLOT", _ => "LETTERBOX" })); Entries.Add((new(WindowX, 7.6f, HouseD + 1.2f), "OPEN WINDOW"));
 
         // Round the side, another open window, in an aisle between two cells of an end room.
-        bool left = rng.Next(2) == 0; var ends = Rooms.Where(r => r.Col == (left ? 0 : cols - 1) && r != Vault).ToList(); var sr = ends[rng.Next(ends.Count)];
+        bool left = rng.Next(2) == 0; var ends = Rooms0.Where(r => r.Col == (left ? 0 : cols - 1) && r != Vault).ToList(); var sr = ends[rng.Next(ends.Count)];
         SideZ = rowZ0[sr.Row] + rng.Next(1, rd[sr.Row]) * Cell; SideAt = left ? -.5f : W + .5f; SideOut = left ? -1 : 1;
         holes.Add(new(false, SideAt, SideZ - 2f, SideZ + 2f, 6.5f, 8.8f)); decoHoles.Add(new(false, SideAt, SideZ - 2.4f, SideZ + 2.4f, 5.8f, 12.3f));
         Entries.Add((new(SideAt + SideOut * .7f, 7.6f, SideZ), "SIDE WINDOW"));
         float sx = left ? 0 : W; entryKeep.Add(new(MathF.Min(sx, sx - SideOut * 4.5f), SideZ - 3.4f, MathF.Max(sx, sx - SideOut * 4.5f), SideZ + 3.4f, 0));
         // Round the back: a back door with a cat flap propped open, or a loading-bay shutter that doesn't quite shut.
         // The low sill keeps the vacuums in.
-        var backs = Rooms.Where(r => r.Row == 0).ToList(); if (Vault != null) backs.Remove(Vault); var bk = Kitchen ?? backs[rng.Next(backs.Count)]; // a house's back door is the kitchen door; never into the vault
+        var backs = Rooms0.Where(r => r.Row == 0).ToList(); if (Vault != null) backs.Remove(Vault); var bk = Kitchen ?? backs[rng.Next(backs.Count)]; // a house's back door is the kitchen door; never into the vault
         BackX = colX0[bk.Col] + rng.Next(1, cw[bk.Col]) * Cell;
         if (Museum) { holes.Add(new(true, -.5f, BackX - 3.4f, BackX + 3.4f, .35f, 1.5f)); decoHoles.Add(new(true, -.5f, BackX - 4.4f, BackX + 4.4f, 0, 11.4f)); }
         else { holes.Add(new(true, -.5f, BackX - .9f, BackX + .9f, .35f, 1.85f)); decoHoles.Add(new(true, -.5f, BackX - 2.9f, BackX + 2.9f, 0, 12.3f)); }
@@ -393,9 +669,9 @@ public class Level
         // The vent goes against a side wall, in an aisle, away from doorways and (if there is a choice) not in the first room.
         // Candidates are aisles against a side wall, or against the back wall, clear of doorways.
         var cands = new List<(Room room, Vector3 pos, Vector3 n)>();
-        foreach (var room in Rooms)
+        foreach (var room in Rooms0)
         {
-            if (Rooms.Count > 2 && (room == EntryRoom || room == Bathroom || room == Vault)) continue; // and not tucked away behind the bathroom's one door
+            if (Rooms0.Count > 2 && (room == EntryRoom || room == Bathroom || room == Vault)) continue; // and not tucked away behind the bathroom's one door
             for (int side = -1; side <= 1; side += 2)
             {
                 float at = side < 0 ? (room.Col == 0 ? -.5f : ColStart(room.Col)) : (room.Col == cols - 1 ? W + .5f : ColEnd(room.Col));
@@ -416,6 +692,77 @@ public class Level
         var mid = new Vector3(W / 2, 0, HouseD / 2);
         var near = cands.OrderBy(q => Vector3.Distance(q.pos, mid)).Take(Math.Max(1, cands.Count / 3)).ToList();
         var v = near[rng.Next(near.Count)]; VentRoom = v.room; VentNormal = v.n; Vent = v.pos;
+
+        // Stairs: a straight flight in a room up to the room right above it, from each storey to the next. Not in the
+        // kitchen, bathroom or vault, nor a room with stairs already, and (where there's a choice) not in the rooms with a
+        // way in, the vent or the bathroom door. Down the middle of the room or along one side, whichever way keeps both
+        // ends and both sides clear of doorways on both floors (and of the vent).
+        for (int si = 0; si + 1 < Storeys.Count; si++)
+        {
+            Storey lo = Storeys[si], hi = Storeys[si + 1];
+            bool Bad(Room r) => r == Vault || r == vaultFront || r == Kitchen || r == Bathroom || r.Stair;
+            bool Busy(Room r) => r == EntryRoom || r == VentRoom || r == bathDoor || r == wr || r == sr;
+            float len = Flight.Steps * Flight.Tread;
+            var opts = new List<(Room a, Room b, bool ax, float lo0, float c, int dir, float score)>();
+            for (int k = 0; k < lo.Rooms.Count; k++)
+            {
+                Room a = lo.Rooms[k], b = hi.Rooms[k];
+                if (Bad(a) || Bad(b)) continue;
+                foreach (bool ax0 in new[] { true, false })
+                {
+                    float r0 = ax0 ? a.X0 : a.Z0, r1 = ax0 ? a.X1 : a.Z1, q0 = ax0 ? a.Z0 : a.X0, q1 = ax0 ? a.Z1 : a.X1;
+                    if (r1 - r0 < len + 5) continue;
+                    float am0 = (r0 + r1) / 2;
+                    foreach (float c0 in new[] { (q0 + q1) / 2, q0 + Flight.Half + .5f, q1 - Flight.Half - .5f })
+                        for (int dir = -1; dir <= 1; dir += 2)
+                        {
+                            // How much is in the way round the flight, its foot and its landing.
+                            float s0 = am0 - len / 2 - 4.5f, s1 = am0 + len / 2 + 4.5f, h = Flight.Half + 2.8f;
+                            var zone = ax0 ? new Rect(s0, c0 - h, s1, c0 + h, 0) : new Rect(c0 - h, s0, c0 + h, s1, 0);
+                            float bad = 0;
+                            foreach (var st in new[] { lo, hi })
+                                foreach (var hh in st.Holes)
+                                {
+                                    bool hit = hh.AlongX ? hh.A1 > zone.X0 && hh.A0 < zone.X1 && hh.At > zone.Z0 - .3f && hh.At < zone.Z1 + .3f
+                                                         : hh.A1 > zone.Z0 && hh.A0 < zone.Z1 && hh.At > zone.X0 - .3f && hh.At < zone.X1 + .3f;
+                                    if (hit) bad += 10;
+                                }
+                            if (lo == Main || hi == Main)
+                                if (Vent.X > zone.X0 - 2 && Vent.X < zone.X1 + 2 && Vent.Z > zone.Z0 - 2 && Vent.Z < zone.Z1 + 2) bad += 10;
+                            if (Busy(a) || Busy(b)) bad += 3;
+                            opts.Add((a, b, ax0, am0 - len / 2, c0, dir, bad + (float)rng.NextDouble()));
+                        }
+                }
+            }
+            if (opts.Count == 0)
+            {   // nowhere long enough: down the middle of the longest room it may go in
+                var a = lo.Rooms.Where(r => !Bad(r) && !Bad(hi.Rooms[lo.Rooms.IndexOf(r)])).OrderByDescending(r => MathF.Max(r.X1 - r.X0, r.Z1 - r.Z0)).First();
+                bool ax1 = a.X1 - a.X0 >= a.Z1 - a.Z0;
+                opts.Add((a, hi.Rooms[lo.Rooms.IndexOf(a)], ax1, (ax1 ? (a.X0 + a.X1) : (a.Z0 + a.Z1)) / 2 - len / 2, ax1 ? (a.Z0 + a.Z1) / 2 : (a.X0 + a.X1) / 2, 1, 0));
+            }
+            var pick = opts.OrderBy(o => o.score).First();
+            var (ra, rb) = (pick.a, pick.b); bool ax = pick.ax; float c = pick.c;
+            var fl = new Flight { Lower = si, Upper = si + 1, AlongX = ax, Lo = pick.lo0, Hi = pick.lo0 + len, C = c, Dir = pick.dir, Y0 = lo.Y, Y1 = hi.Y };
+            Flights.Add(fl); ra.Stair = rb.Stair = true;
+            Rect Span(float a0, float a1, float h)
+            {
+                float s0 = MathF.Min(a0, a1), s1 = MathF.Max(a0, a1);
+                return ax ? new(s0, c - h, s1, c + h, 0) : new(c - h, s0, c + h, s1, 0);
+            }
+            var well = Span(fl.Lo, fl.Hi, Flight.Half + .1f); hi.Well = (well.X0, well.Z0, well.X1, well.Z1);
+            // Furniture keeps clear of the flight and its foot below, and of the stairwell and the landing at the top above.
+            lo.Keep.Add(Span(fl.Bot - fl.Dir * 3.9f, fl.End + fl.Dir * .6f, Flight.Half + 1.7f));
+            hi.Keep.Add(Span(fl.Bot - fl.Dir * 1.4f, fl.End + fl.Dir * 3.9f, Flight.Half + 2.1f));
+            // And the whole width of the room stays clear from the foot (and the top) to the end wall, so there's always a
+            // way round to the stairs rather than a pocket walled in by furniture.
+            Rect Band(Room r, float a0, float a1)
+            {
+                float s0 = MathF.Max(MathF.Min(a0, a1), ax ? r.X0 : r.Z0), s1 = MathF.Min(MathF.Max(a0, a1), ax ? r.X1 : r.Z1);
+                return ax ? new(s0, r.Z0, s1, r.Z1, 0) : new(r.X0, s0, r.X1, s1, 0);
+            }
+            lo.Keep.Add(Band(ra, fl.Bot - fl.Dir * 9, fl.Bot));
+            hi.Keep.Add(Band(rb, fl.End, fl.End + fl.Dir * 9));
+        }
     }
 
     /// <summary>The wall from s to e (wall centre to wall centre) between two rooms.</summary>
@@ -490,7 +837,8 @@ public class Level
         bool On(Hole h) => h.AlongX
             ? h.At > 0 && h.At < HouseD && (MathF.Abs(h.At - r.Z0) < 2.5f || MathF.Abs(h.At - r.Z1) < 2.5f) && h.A0 < r.X1 && h.A1 > r.X0
             : h.At > 0 && h.At < W && (MathF.Abs(h.At - r.X0) < 2.5f || MathF.Abs(h.At - r.X1) < 2.5f) && h.A0 < r.Z1 && h.A1 > r.Z0;
-        return (doorways.Count(On), opens.Count(On));
+        var s = Storeys[r.Floor];
+        return (s.Doorways.Count(On), s.Opens.Count(On));
     }
     bool IsOpen(bool alongX, float at, float mid) => opens.Any(h => h.AlongX == alongX && MathF.Abs(h.At - at) < .01f && h.A0 < mid && h.A1 > mid);
 
@@ -538,7 +886,8 @@ public class Level
 
     void SolidWall(bool alongX, float at, float half, float a0, float a1)
     {
-        foreach (var (s0, s1, t0, t1) in Cut(a0, a1, 0, 40, HolesOn(alongX, at, false)))
+        // Up to the floor slab above, or (on the top storey) well out of reach of a climbing bunny.
+        foreach (var (s0, s1, t0, t1) in Cut(a0, a1, 0, cur.Top ? 40 : StoreyH, HolesOn(alongX, at, false)))
             Block(alongX ? new(s0, t0, at - half) : new(at - half, t0, s0), alongX ? new(s1, t1, at + half) : new(at + half, t1, s1), 0, visible: false);
     }
 
@@ -555,20 +904,40 @@ public class Level
     }
 
     // ---- house ---------------------------------------------------------------------------
+    /// <summary>A rectangle minus the stairwell (if any, and if it overlaps), as up to four rectangles.</summary>
+    static IEnumerable<(float x0, float z0, float x1, float z1)> Minus(float x0, float z0, float x1, float z1, (float x0, float z0, float x1, float z1)? hole)
+    {
+        if (hole is not { } h || h.x0 >= x1 || h.x1 <= x0 || h.z0 >= z1 || h.z1 <= z0) { yield return (x0, z0, x1, z1); yield break; }
+        if (h.x0 > x0) yield return (x0, z0, h.x0, z1);
+        if (h.x1 < x1) yield return (h.x1, z0, x1, z1);
+        float cx0 = MathF.Max(x0, h.x0), cx1 = MathF.Min(x1, h.x1);
+        if (h.z0 > z0) yield return (cx0, z0, cx1, h.z0);
+        if (h.z1 < z1) yield return (cx0, h.z1, cx1, z1);
+    }
+
     void BuildHouse()
     {
-        // Floorboards run along X in staggered lengths, stained per room. Museum galleries get chequered marble instead.
-        foreach (var room in Rooms)
+        bool cellar = cur.Kind == Tier.Basement, marble = Museum && cur.Kind is Tier.Main or Tier.Upstairs, basement = Storeys[0].Kind == Tier.Basement;
+        var well = cur.Well;
+        // A piece of floor, cut round the stairwell if there is one; gx and gz are the joints left between pieces.
+        void Floor(float x0, float z0, float x1, float z1, float gx, float gz, uint col)
+        {
+            foreach (var (a0, b0, a1, b1) in Minus(x0, z0, x1, z1, well))
+                if (a1 - a0 > gx + .05f && b1 - b0 > gz + .05f) Vis(Shape.Box, new((a0 + a1) / 2, -.15f, (b0 + b1) / 2), new(a1 - a0 - gx, .3f, b1 - b0 - gz), col);
+        }
+        // Floorboards run along X in staggered lengths, stained per room. Museum galleries get chequered marble instead, and
+        // cellars stone flags.
+        foreach (var room in cur.Rooms)
         {
             float rx0 = ColStart(room.Col), rx1 = ColEnd(room.Col), rz0 = RowStart(room.Row), rz1 = RowEnd(room.Row);
-            if (Museum || room.T.Tiles)
+            if (marble || room.T.Tiles || cellar)
             {
                 // Big chequered marble in the museum; a kitchen's quarry tiles, or a bathroom's smaller ones, in a house.
-                float T = Museum ? 2.5f : room == Bathroom ? 1.6f : 2.2f; uint light = Museum ? 0x6E6A62FF : room == Bathroom ? 0xE4E2DAFF : 0xD8CDB4FF;
+                float T = cellar ? 3f : Museum ? 2.5f : room == Bathroom ? 1.6f : 2.2f; uint light = Museum ? 0x6E6A62FF : room == Bathroom ? 0xE4E2DAFF : 0xD8CDB4FF;
                 for (float x = rx0; x < rx1 - .01f; x += T) for (float z = rz0; z < rz1 - .01f; z += T)
                 {
                     float x1 = MathF.Min(rx1, x + T), z1 = MathF.Min(rz1, z + T); bool dark = ((int)MathF.Round(x / T) + (int)MathF.Round(z / T)) % 2 == 0;
-                    Vis(Shape.Box, new((x + x1) / 2, -.15f, (z + z1) / 2), new(x1 - x - .05f, .3f, z1 - z - .05f), Shade(dark ? (Museum ? Shade(room.T.Floor, .55f) : room.T.Floor) : light, R(.95f, 1.04f)));
+                    Floor(x, z, x1, z1, .05f, .05f, cellar ? Shade(room.T.Floor, R(.8f, 1.25f)) : Shade(dark ? (Museum ? Shade(room.T.Floor, .55f) : room.T.Floor) : light, R(.95f, 1.04f)));
                 }
                 continue;
             }
@@ -578,17 +947,47 @@ public class Level
                 while (x < rx1)
                 {
                     float len = R(6, 11), a = Math.Max(rx0, x), b = Math.Min(rx1, x + len), z1 = Math.Min(rz1, z + 1.47f);
-                    if (b > a + .1f && z1 > z + .05f) Vis(Shape.Box, new((a + b) / 2, -.15f, (z + z1) / 2), new(b - a - .04f, .3f, z1 - z), Shade(room.T.Floor, R(.82f, 1.12f)));
+                    if (b > a + .1f && z1 > z + .05f) Floor(a, z, b, z1, .04f, 0, Shade(room.T.Floor, R(.82f, 1.12f)));
                     x += len;
                 }
             }
         }
-        // Ground, the edge of the grounds, then the house's four outside walls (with their ways in cut through).
-        Block(new(MinX - 5, -2, MinZ - 5), new(MaxX + 5, 0, D + 5), 0, visible: false);
-        Block(new(MinX - 1, 0, MinZ - 1), new(MinX, 40, D + 1), 0, visible: false);
-        Block(new(MaxX, 0, MinZ - 1), new(MaxX + 1, 40, D + 1), 0, visible: false);
-        Block(new(MinX - 1, 0, MinZ - 1), new(MaxX + 1, 40, MinZ), 0, visible: false);
-        Block(new(MinX - 1, 0, D), new(MaxX + 1, 40, D + 1), 0, visible: false);
+        if (cur == Main)
+        {
+            // Ground (stopping at the walls if there's a basement under the house), the edge of the grounds, then the
+            // house's four outside walls (with their ways in cut through).
+            if (!basement) Block(new(MinX - 5, -2, MinZ - 5), new(MaxX + 5, 0, D + 5), 0, visible: false);
+            else
+            {
+                Block(new(MinX - 5, -2, MinZ - 5), new(MaxX + 5, 0, -1), 0, visible: false);
+                Block(new(MinX - 5, -2, HouseD + 1), new(MaxX + 5, 0, D + 5), 0, visible: false);
+                Block(new(MinX - 5, -2, -1), new(-1, 0, HouseD + 1), 0, visible: false);
+                Block(new(W + 1, -2, -1), new(MaxX + 5, 0, HouseD + 1), 0, visible: false);
+            }
+            Block(new(MinX - 1, 0, MinZ - 1), new(MinX, 40, D + 1), 0, visible: false);
+            Block(new(MaxX, 0, MinZ - 1), new(MaxX + 1, 40, D + 1), 0, visible: false);
+            Block(new(MinX - 1, 0, MinZ - 1), new(MaxX + 1, 40, MinZ), 0, visible: false);
+            Block(new(MinX - 1, 0, D), new(MaxX + 1, 40, D + 1), 0, visible: false);
+        }
+        // Every storey but a ground floor on the ground stands on a slab (with the stairwell cut out of it)...
+        if (cur != Main || basement)
+            foreach (var (a0, b0, a1, b1) in Minus(-1, -1, W + 1, HouseD + 1, well)) Block(new(a0, -1, b0), new(a1, 0, b1), 0, visible: false);
+        // ...and every storey with another above it has a ceiling: plaster, or bare stone in a cellar.
+        if (!cur.Top)
+        {
+            var up = Storeys[cur.Index + 1].Well;
+            foreach (var room in cur.Rooms)
+                foreach (var (a0, b0, a1, b1) in Minus(ColStart(room.Col), RowStart(room.Row), ColEnd(room.Col), RowEnd(room.Row), up))
+                    Vis(Shape.Box, new((a0 + a1) / 2, WallH + .36f, (b0 + b1) / 2), new(a1 - a0, .68f, b1 - b0), cellar ? Shade(room.T.Paper, .8f) : Museum ? 0xD8D0C0FFu : 0xC8BEA8FFu);
+        }
+        // Under the roof, collar beams cross each attic room overhead.
+        if (cur.Kind == Tier.Attic)
+            foreach (var room in cur.Rooms)
+            {
+                bool longX = room.X1 - room.X0 >= room.Z1 - room.Z0; float a0 = longX ? room.X0 : room.Z0, a1 = longX ? room.X1 : room.Z1;
+                for (float a = a0 + 2.5f; a < a1 - 2; a += 5)
+                    Vis(Shape.Box, longX ? new(a, 13.9f, (room.Z0 + room.Z1) / 2) : new((room.X0 + room.X1) / 2, 13.9f, a), longX ? new(.5f, .6f, room.Z1 - room.Z0 - .1f) : new(room.X1 - room.X0 - .1f, .6f, .5f), 0x4A3828FF);
+            }
         SolidWall(true, HouseD + .5f, .5f, -1, W + 1);
         SolidWall(true, -.5f, .5f, -1, W + 1);
         SolidWall(false, -.5f, .5f, -1, HouseD + 1);
@@ -596,12 +995,12 @@ public class Level
         for (int c = 1; c < cols; c++) for (int r = 0; r < rows; r++)
         {
             SolidWall(false, ColStart(c), Tw, RowStart(r), RowEnd(r));
-            if (!IsOpen(false, ColStart(c), (RowStart(r) + RowEnd(r)) / 2)) Vis(Shape.Box, new(ColStart(c), WallH + .1f, (RowStart(r) + RowEnd(r)) / 2), new(.7f, .2f, RowEnd(r) - RowStart(r)), 0x4A3428FF);
+            if (cur.Top && !IsOpen(false, ColStart(c), (RowStart(r) + RowEnd(r)) / 2)) Vis(Shape.Box, new(ColStart(c), WallH + .1f, (RowStart(r) + RowEnd(r)) / 2), new(.7f, .2f, RowEnd(r) - RowStart(r)), 0x4A3428FF);
         }
         for (int r = 1; r < rows; r++) for (int c = 0; c < cols; c++)
         {
             SolidWall(true, RowStart(r), Tw, ColStart(c), ColEnd(c));
-            if (!IsOpen(true, RowStart(r), (ColStart(c) + ColEnd(c)) / 2)) Vis(Shape.Box, new((ColStart(c) + ColEnd(c)) / 2, WallH + .1f, RowStart(r)), new(ColEnd(c) - ColStart(c), .2f, .7f), 0x4A3428FF);
+            if (cur.Top && !IsOpen(true, RowStart(r), (ColStart(c) + ColEnd(c)) / 2)) Vis(Shape.Box, new((ColStart(c) + ColEnd(c)) / 2, WallH + .1f, RowStart(r)), new(ColEnd(c) - ColStart(c), .2f, .7f), 0x4A3428FF);
         }
         // Where a wall was knocked through: timber posts where it met other walls, a beam overhead, and a strip where the floors meet.
         var posts = new HashSet<(int, int)>();
@@ -628,7 +1027,7 @@ public class Level
             if (!Museum) Vis(Shape.Box, mid + new Vector3(0, -.14f, 0), h.AlongX ? new(len, .3f, .5f) : new(.5f, .3f, len), 0x4A3428FF);
         }
 
-        foreach (var room in Rooms)
+        foreach (var room in cur.Rooms)
         {
             int c = room.Col, r = room.Row;
             var xc = room.Xi.Select(i => cellX[i] + Cell / 2).ToList(); var zc = room.Zi.Select(j => cellZ[j] + Cell / 2).ToList();
@@ -662,13 +1061,68 @@ public class Level
             }
             Reveal(h, Tw * 2, h == vaultDoor ? 0x50565EFF : Museum ? 0xC8C0B0FF : 0x8A6A3FFF);
         }
-        if (vaultDoor is Hole vd) VaultDoor(vd);
+        if (vaultDoor is Hole vd && Vault?.Floor == cur.Index) VaultDoor(vd);
+        foreach (var f in Flights) { if (f.Lower == cur.Index) Stairs(f); if (f.Upper == cur.Index) Banisters(f); }
 
+        if (cur != Main) return;
         Vis(Shape.Box, Vent + new Vector3(0, .03f, 0), new(3, .1f, 3), 0x2B2F33FF);
         for (int i = -3; i <= 3; i++) Vis(Shape.Box, Vent + new Vector3(i * .4f, .1f, 0), new(.12f, .1f, 2.6f), 0x8FF0C0FF, true);
         Lamps.Add(new Lamp { Pos = Vent + new Vector3(0, 1.4f, 0), Color = new(.25f, .9f, .6f), Radius = 8 });
     }
 
+    // ---- stairs ------------------------------------------------------------------------------
+    /// <summary>A flight, on the storey it climbs from: solid steps (shallow enough to walk up) with a runner up the middle,
+    /// strings along both sides and a handrail on posts.</summary>
+    void Stairs(Flight f)
+    {
+        uint wood = Museum ? 0xB8B0A4FFu : Workshop ? 0x7A4A2EFFu : 0x6A4A32FFu, run = Museum ? 0x7A2A2AFFu : Workshop ? 0x2E6A3AFFu : Pick(Cloths), rail = Museum ? 0xB98B3EFFu : 0x4A3428FFu;
+        float rise = StoreyH / Flight.Steps;
+        for (int k = 0; k < Flight.Steps; k++)
+        {
+            float a0 = f.Bot + f.Dir * k * Flight.Tread, a1 = a0 + f.Dir * Flight.Tread, top = (k + 1) * rise;
+            var p = f.P(MathF.Min(a0, a1), 0, -Flight.Half); var q = f.P(MathF.Max(a0, a1), top, Flight.Half);
+            Block(p, q, Shade(wood, k % 2 == 0 ? 1 : .92f));
+            Vis(Shape.Box, f.P((a0 + a1) / 2, top + .025f), f.AlongX ? new(Flight.Tread, .05f, 2.6f) : new(2.6f, .05f, Flight.Tread), run);
+            if (k % 6 == 3) for (int s = -1; s <= 1; s += 2)
+                Vis(Shape.Box, f.P((a0 + a1) / 2, top + 1.6f, s * (Flight.Half - .18f)), new(.16f, 3.2f, .16f), rail);
+        }
+        float L = f.Len, H = StoreyH, slope = MathF.Sqrt(L * L + H * H), deg = MathF.Atan2(H, L) * 180 / MathF.PI, am = (f.Lo + f.Hi) / 2;
+        var rot = f.AlongX ? new Vector3(0, 0, f.Dir * deg) : new Vector3(-f.Dir * deg, 0, 0);
+        Vector3 Long(float len, float h, float w) => f.AlongX ? new(len, h, w) : new(w, h, len);
+        for (int s = -1; s <= 1; s += 2)
+        {
+            Vis(Shape.Box, f.P(am, H / 2 + .2f, s * (Flight.Half + .17f)), Long(slope + .8f, 1.2f, .3f), rail, rot: rot);   // string
+            Vis(Shape.Box, f.P(am, H / 2 + 3.3f, s * (Flight.Half - .18f)), Long(slope, .26f, .3f), rail, rot: rot);      // handrail
+        }
+    }
+    /// <summary>Round the stairwell on the storey above: a solid balustrade along both sides and across the bottom end,
+    /// open at the top of the flight.</summary>
+    void Banisters(Flight f)
+    {
+        uint wood = Museum ? 0xD8D0C0FFu : 0x6A4A32FFu, dark = Museum ? 0xB8B0A4FFu : 0x4A3428FFu;
+        const float h = 3.6f; float o = Flight.Half + .1f, e = f.Bot - f.Dir * .3f;
+        void Solid(float a0, float a1, float c0, float c1) { var p = f.P(MathF.Min(a0, a1), 0, c0); var q = f.P(MathF.Max(a0, a1), h, c1); Block(Vector3.Min(p, q), Vector3.Max(p, q), 0, visible: false); }
+        void Bx(float a0, float a1, float y0, float y1, float c0, float c1, uint col)
+        { var p = f.P(MathF.Min(a0, a1), y0, c0); var q = f.P(MathF.Max(a0, a1), y1, c1); Vis(Shape.Box, (p + q) / 2, Vector3.Abs(q - p), col); }
+        for (int s = -1; s <= 1; s += 2)
+        {
+            float c0 = s < 0 ? -o - .3f : o, c1 = s < 0 ? -o : o + .3f, cm = (c0 + c1) / 2;
+            Solid(e, f.End, c0, c1);
+            Bx(e, f.End, h - .25f, h, cm - .16f, cm + .16f, wood);           // top rail
+            Bx(e, f.End, 0, .25f, cm - .13f, cm + .13f, dark);               // bottom rail
+            for (float a = MathF.Min(e, f.End) + .8f; a < MathF.Max(e, f.End) - .5f; a += .8f) Bx(a - .07f, a + .07f, .2f, h - .1f, cm - .07f, cm + .07f, dark);
+            foreach (float a in new[] { e, f.End }) Bx(a - .27f, a + .27f, 0, h + .3f, cm - .27f, cm + .27f, wood); // newel posts
+        }
+        // across the bottom end of the well
+        Solid(e - f.Dir * .3f, e, -o - .3f, o + .3f);
+        float em = e - f.Dir * .15f;
+        Bx(em - .16f, em + .16f, h - .25f, h, -o, o, wood); Bx(em - .13f, em + .13f, 0, .25f, -o, o, dark);
+        for (float c = -o + .6f; c < o - .3f; c += .8f) Bx(em - .07f, em + .07f, .2f, h - .1f, c - .07f, c + .07f, dark);
+    }
+
+    /// <summary>Cellars have no windows (they're underground) and no pictures; attics have windows but nothing on the walls.</summary>
+    bool Windows => cur.Kind != Tier.Basement;
+    bool Pictures => cur.Kind is Tier.Main or Tier.Upstairs;
     /// <summary>Wallpaper, panelling and either moonlit windows (outer walls) or paintings on one face of one room.</summary>
     void Face(bool alongX, float face, float inward, float at, float a0, float a1, Theme th, IEnumerable<float> centres, bool outer)
     {
@@ -684,17 +1138,17 @@ public class Level
         foreach (float a in centres)
         {
             if (deco.Any(h => h.A1 > a - 2.5f && h.A0 < a + 2.5f && h.Y1 > 5.5f)) continue;
-            if (outer && rng.Next(3) > 0)
+            if (outer && Windows && rng.Next(3) > 0)
             {   // moonlit window
-                Views.Add(new View { AlongX = alongX, Face = face, Inward = inward, A0 = a - 2.3f, A1 = a + 2.3f, Y0 = 6.1f, Window = true });
+                Views.Add(new View { AlongX = alongX, Face = face, Inward = inward, A0 = a - 2.3f, A1 = a + 2.3f, Y0 = 6.1f, Window = true, Floor = cur.Index });
                 V(a - 2.3f, a + 2.3f, 6.1f, 12.5f, .02f, .16f, 0xC9B08AFF);
                 for (int i = -1; i <= 1; i += 2) for (int j = -1; j <= 1; j++)
                     V(a + i * 1.05f - .975f, a + i * 1.05f + .975f, 9.3f + j * 2 - .9f, 9.3f + j * 2 + .9f, .08f, .1f, 0x5F86B8FF, true);
             }
-            else if (outer || rng.Next(2) == 0)
+            else if (Pictures && (outer || rng.Next(2) == 0))
             {   // small abstract painting: stacked colour bands (hung after the furniture, if there's room)
                 float pa = a; uint c = Pick(Cloths);
-                Views.Add(new View { AlongX = alongX, Face = face, Inward = inward, A0 = a - 1.76f, A1 = a + 1.76f, Y0 = 7.1f, Draw = () =>
+                Views.Add(new View { AlongX = alongX, Face = face, Inward = inward, A0 = a - 1.76f, A1 = a + 1.76f, Y0 = 7.1f, Floor = cur.Index, Draw = () =>
                 {
                     V(pa - 1.76f, pa + 1.76f, 7.1f, 9.9f, .04f, .2f, 0xB98B3EFF); // edges clear of the wallpaper stripes
                     for (int i = 0; i < 3; i++) V(pa - 1.45f, pa + 1.45f, 7.7f + i * .8f - .39f, 7.7f + i * .8f + .39f, .12f, .1f, Shade(c, .7f + i * .4f));
@@ -728,17 +1182,18 @@ public class Level
         foreach (float a in centres)
         {
             if (deco.Any(h => h.A1 > a - 3.4f && h.A0 < a + 3.4f && h.Y1 > 5.5f)) continue;
-            if (outer && rng.Next(3) == 0)
+            if (outer && Windows && rng.Next(3) == 0)
             {   // tall moonlit window
-                Views.Add(new View { AlongX = alongX, Face = face, Inward = inward, A0 = a - 2.4f, A1 = a + 2.4f, Y0 = 5.4f, Window = true });
+                Views.Add(new View { AlongX = alongX, Face = face, Inward = inward, A0 = a - 2.4f, A1 = a + 2.4f, Y0 = 5.4f, Window = true, Floor = cur.Index });
                 V(a - 2.4f, a + 2.4f, 5.4f, 12.8f, .02f, .16f, 0xD8D0C0FF);
                 for (int i = -1; i <= 1; i += 2) for (int j = -1; j <= 1; j++)
                     V(a + i * 1.05f - .975f, a + i * 1.05f + .975f, 9.1f + j * 2.3f - 1.05f, 9.1f + j * 2.3f + 1.05f, .08f, .1f, 0x5F86B8FF, true);
                 continue;
             }
+            if (!Pictures) continue;
             bool portrait = rng.Next(2) == 0; float hw = portrait ? 1.9f : 3f, y0 = 5.6f, y1 = portrait ? 11.2f : 10.2f;
             // Hung after the exhibits are placed, if nothing tall ended up in front of it.
-            Views.Add(new View { AlongX = alongX, Face = face, Inward = inward, A0 = a - hw - .35f, A1 = a + hw + .35f, Y0 = y0 - .35f, Draw = () => Painting(a, portrait, hw, y0, y1) });
+            Views.Add(new View { AlongX = alongX, Face = face, Inward = inward, A0 = a - hw - .35f, A1 = a + hw + .35f, Y0 = y0 - .35f, Floor = cur.Index, Draw = () => Painting(a, portrait, hw, y0, y1) });
         }
         void Painting(float a, bool portrait, float hw, float y0, float y1)
         {
@@ -854,7 +1309,7 @@ public class Level
             Vis(Shape.Box, new((x + x1) / 2, -.15f, (z + z1) / 2), new(x1 - x, .3f, z1 - z), ws ? Shade(Snow, R(.93f, 1.01f)) : Shade(0x2F4A2CFF, R(.92f, 1.06f)));
         }
         for (float z = F + 1.6f; z < D - .6f; z += 1.6f) Vis(Shape.Box, new(dx + R(-.15f, .15f), -.08f, z + .7f), new(3.4f, .3f, 1.4f), Shade(stone, R(.85f, 1.1f)));
-        Rugs.Add((dx - 1.6f, F + 1.7f, dx + 1.6f, F + 2.9f));
+        Rugs.Add((dx - 1.6f, F + 1.7f, dx + 1.6f, F + 2.9f, 0));
         Vis(Shape.Box, new(dx, .1f, F + 2.3f), new(3.2f, .06f, 1.2f), 0x7A5A34FF); Vis(Shape.Box, new(dx, .12f, F + 2.3f), new(2.8f, .06f, .8f), 0x9A7444FF);
         for (int s = -1; s <= 1; s += 2)
         {
@@ -911,6 +1366,60 @@ public class Level
             break;
         }
         Start = new(dx + R(-1, 1), .1f, D - 6);
+    }
+
+    // ---- the outside of the storeys above the ground floor ----------------------------------
+    /// <summary>All four outside walls of an upstairs or attic storey, in the same brick (stone, boards) as the ground floor,
+    /// with a window at every cell. The ground floor's cornice stays on as a band between the storeys; the top storey gets
+    /// the cornice and the wall tops.</summary>
+    void UpperFacade(Storey s)
+    {
+        bool m = Museum, ws = Workshop; float b = s.Y;
+        uint wallC = m ? 0xB8AE9CFFu : ws ? WsRed : 0x6E3A2EFFu, lineC = m ? 0x948A7AFFu : ws ? 0x6E1E1CFFu : 0x4A2A24FFu, pale = 0xD8D0C0FFu,
+             top = m ? pale : ws ? Snow : 0x2E2630FF, stone = m ? 0xB8AE9CFF : 0x8A8478FF, cream = ws ? 0xF4F0E8FFu : pale;
+        float corn = m ? .8f : .5f, cornIn = m ? .4f : .25f, cornY0 = m ? 14.6f : 14.8f, cornY1 = m ? 15.9f : 15.8f, capY = m ? 15.6f : 15.5f, capH = m ? .6f : .3f;
+        var xs = cellX.Select(x => x + Cell / 2).ToList(); var zs = cellZ.Select(z => z + Cell / 2).ToList();
+        var walls = new (bool alongX, float face, float o, float a0, float a1, List<float> centres, float c0, float c1)[]
+        {
+            (true, HouseD + 1, 1, -1, W + 1, xs, -1 - corn, W + 1 + corn),
+            (true, -1, -1, -1, W + 1, xs, -1 - corn, W + 1 + corn),
+            (false, -1, -1, -.76f, HouseD + .76f, zs, -1, HouseD + 1),
+            (false, W + 1, 1, -.76f, HouseD + .76f, zs, -1, HouseD + 1),
+        };
+        foreach (var (ax, face, o, w0, w1, centres, c0, c1) in walls)
+        {
+            void S(float b0, float b1, float y0, float y1, float off, float th, uint c, bool glow = false) => Slab(ax, face, o, b0, b1, b + y0, b + y1, off, th, c, null, glow);
+            Slab(ax, face, o, w0, w1, b - .59f, b + 15.4f, -.12f, .24f, wallC);
+            float a0 = ax ? w0 - .02f : w0, a1 = ax ? w1 + .02f : w1;
+            if (m) { for (float y = 1.8f; y < 14; y += 1.6f) S(a0, a1, y - .04f, y + .04f, .01f, .04f, lineC); S(a0, a1, 13.4f, 14.6f, .1f, .3f, pale); }
+            else for (float y = 1.1f; y < 15; y += 1.1f) S(a0, a1, y - .05f, y + .05f, .01f, .04f, lineC);
+            if (s.Top)
+            {
+                Slab(ax, face, o, c0, c1, b + cornY0, b + cornY1, cornIn, corn, top);
+                if (ws) FairyLights(ax, face + o * .45f, c0 + .4f, c1 - .4f, b + 14.45f);
+            }
+            foreach (float a in centres)
+            {
+                if (m)
+                {
+                    S(a - 2.1f, a + 2.1f, 5.4f, 12.2f, .04f, .16f, pale);
+                    for (int p = -1; p <= 1; p += 2) for (int q = -1; q <= 1; q++)
+                        S(a + p * .95f - .85f, a + p * .95f + .85f, 8.8f + q * 2.1f - .95f, 8.8f + q * 2.1f + .95f, .1f, .1f, 0x3E5578FF);
+                    S(a - 2.4f, a + 2.4f, 5.1f, 5.4f, .2f, .5f, stone);
+                    S(a - 2.4f, a + 2.4f, 12.2f, 12.6f, .2f, .5f, stone);
+                }
+                else
+                {
+                    S(a - 2.3f, a + 2.3f, 6.1f, 12.5f, .04f, .16f, cream);
+                    for (int p = -1; p <= 1; p += 2) for (int q = -1; q <= 1; q++)
+                        S(a + p * 1.05f - .975f, a + p * 1.05f + .975f, 9.3f + q * 2 - .9f, 9.3f + q * 2 + .9f, .1f, .1f, 0x3E5578FF);
+                    S(a - 2.6f, a + 2.6f, 5.85f, 6.15f, .2f, .5f, stone);
+                }
+            }
+        }
+        if (!s.Top) return;
+        foreach (float z in new[] { -.5f, HouseD + .5f }) Vis(Shape.Box, new(W / 2, b + capY, z), new(W + 2.3f, capH, 1.3f), top);
+        foreach (float x in new[] { -.5f, W + .5f }) Vis(Shape.Box, new(x, b + capY, HouseD / 2), new(1.3f, capH, HouseD - .3f), top);
     }
 
     // ---- the trash can: where caught bunnies end up -------------------------------------------
@@ -977,7 +1486,7 @@ public class Level
             Slab(true, F, 1, a - 2.4f, a + 2.4f, 12.2f, 12.6f, .2f, .5f, stone);
         }
         // A stepped pediment over the entrance, with a brass name plaque.
-        for (int k = 0; k < 4; k++) Vis(Shape.Box, new(dx, 16.2f + k * .7f, fz + .1f), new(16 - k * 4, .7f, 1.5f), k % 2 == 0 ? pale : stone);
+        for (int k = 0; k < 4; k++) Vis(Shape.Box, new(dx, Storeys[^1].Y + 16.2f + k * .7f, fz + .1f), new(16 - k * 4, .7f, 1.5f), k % 2 == 0 ? pale : stone); // on the top storey's cornice
         Slab(true, F, 1, dx - 3.6f, dx + 3.6f, 13.6f, 14.4f, .45f, .1f, brass);
         Slab(true, F, 1, dx - 3.3f, dx + 3.3f, 13.75f, 14.25f, .5f, .06f, 0x3A2A1AFF);
         // Exhibition banners hanging either side of the door.
@@ -1042,7 +1551,7 @@ public class Level
             Vis(Shape.Box, new((x + x1) / 2, -.15f, (z + z1) / 2), new(x1 - x - .06f, .3f, z1 - z - .06f), Shade(0x46423EFF, R(.88f, 1.08f)));
         }
         Vis(Shape.Box, new(dx, -.06f, (F + D) / 2), new(6.5f, .3f, D - F), 0x5E5A54FF);
-        Rugs.Add((dx - 1.6f, F + 2.3f, dx + 1.6f, F + 3.5f));
+        Rugs.Add((dx - 1.6f, F + 2.3f, dx + 1.6f, F + 3.5f, 0));
         Vis(Shape.Box, new(dx, .14f, F + 2.9f), new(3.2f, .06f, 1.2f), 0x7A2A2AFF); Vis(Shape.Box, new(dx, .16f, F + 2.9f), new(2.8f, .06f, .8f), 0x9A3A3AFF);
         for (int s = -1; s <= 1; s += 2)
         {
@@ -1322,7 +1831,7 @@ public class Level
     // more pieces lined up along the walls facing into the room, a grouping in the middle, and odds and ends in corners.
     // A piece's front is its local +z. o turns it so the front faces: 0 +z, 1 +x, 2 -z, 3 -x.
 
-    readonly record struct Rect(float X0, float Z0, float X1, float Z1, int G)
+    internal readonly record struct Rect(float X0, float Z0, float X1, float Z1, int G)
     {
         public bool Hits(Rect o, float pad) => X0 < o.X1 + pad && X1 > o.X0 - pad && Z0 < o.Z1 + pad && Z1 > o.Z0 - pad;
     }
@@ -1368,6 +1877,8 @@ public class Level
         Piece.Tree => (-3.1f, -3.1f, 3.1f, 3.1f),
         Piece.Sack => (-1f, -1f, 1f, 1f),
         Piece.RockingHorse => (-1.45f, -.85f, 1.45f, .85f),
+        Piece.WineRack => (-2.7f, -1.1f, 2.7f, 1.1f),
+        Piece.Trunk => (-2.2f, -1.3f, 2.2f, 1.3f),
         _ => (-.9f, -.9f, .9f, .9f), // chair, plant, nightstand
     };
     static Rect FootRect(Piece p, Vector3 c, int o, int g, float len = 0)
@@ -1376,7 +1887,7 @@ public class Level
         return new(MathF.Min(a.X, b.X), MathF.Min(a.Z, b.Z), MathF.Max(a.X, b.X), MathF.Max(a.Z, b.Z), g);
     }
 
-    void BuildFurniture() { foreach (var room in Rooms) Furnish(room); }
+    void BuildFurniture() { foreach (var room in cur.Rooms) Furnish(room); }
 
     void Furnish(Room room)
     {
@@ -1384,13 +1895,13 @@ public class Level
         // Keep the vent and the letterbox landing clear.
         if (room == VentRoom) keep.Add(new(Vent.X - 4.4f, Vent.Z - 4.4f, Vent.X + 4.4f, Vent.Z + 4.4f, 0));
         if (room == EntryRoom) keep.Add(new(DoorX - 3.2f, HouseD - 4.5f, DoorX + 3.2f, HouseD, 0));
-        if (room.Contains(new(WindowX, 0, HouseD - 1), .1f)) keep.Add(new(WindowX - 3.4f, HouseD - 4.5f, WindowX + 3.4f, HouseD, 0));
+        if (cur == Main && room.Contains(new(WindowX, 0, HouseD - 1), .1f)) keep.Add(new(WindowX - 3.4f, HouseD - 4.5f, WindowX + 3.4f, HouseD, 0));
         keep.AddRange(entryKeep);
         // Wall pieces (group 0) can sit close together; a centre grouping keeps a vacuum-wide aisle from everything else.
         // (3.4 leaves at least one row of nav cells, so no pocket of floor gets sealed off.)
         static float Pad(int a, int b) => a == b ? (a == 0 ? .3f : .2f) : (a > 0 || b > 0 ? 3.4f : .2f);
         // The space in front of each window and picture on this room's walls.
-        var fronts = Views.Where(v => room.Contains(v.AlongX ? new(v.A0 / 2 + v.A1 / 2, 0, v.Face + v.Inward) : new(v.Face + v.Inward, 0, v.A0 / 2 + v.A1 / 2)))
+        var fronts = Views.Where(v => v.Floor == cur.Index && room.Contains(v.AlongX ? new(v.A0 / 2 + v.A1 / 2, 0, v.Face + v.Inward) : new(v.Face + v.Inward, 0, v.A0 / 2 + v.A1 / 2)))
             .Select(v => (v, r: v.AlongX ? new Rect(v.A0, MathF.Min(v.Face, v.Face + v.Inward * ViewDepth), v.A1, MathF.Max(v.Face, v.Face + v.Inward * ViewDepth), 0)
                                          : new Rect(MathF.Min(v.Face, v.Face + v.Inward * ViewDepth), v.A0, MathF.Max(v.Face, v.Face + v.Inward * ViewDepth), v.A1, 0))).ToList();
         // claim: the feature piece may stand in front of a picture (which then isn't hung), never a window.
@@ -1414,7 +1925,7 @@ public class Level
             }
             foreach (var f in under) f.v.Off = true;
             placed.Add(r); if (lamp) lamps--;
-            Standing.Add((r.X0, r.Z0, r.X1, r.Z1, top));
+            Standing.Add((r.X0, r.Z0, r.X1, r.Z1, top, 0));
             return true;
         }
 
@@ -1508,7 +2019,8 @@ public class Level
         if (th.Centre == Centre.None)
         {   // just a rug, kept clear of the furniture so its edges don't run into anything
             float hx = R(3, 4), hz = R(2.4f, 3);
-            if (!placed.Any(q => q.Hits(new Rect(mid.X - hx, mid.Z - hz, mid.X + hx, mid.Z + hz, 0), .1f))) Rug(mid, hx, hz);
+            var rr = new Rect(mid.X - hx, mid.Z - hz, mid.X + hx, mid.Z + hz, 0);
+            if (!placed.Any(q => q.Hits(rr, .1f)) && !keep.Any(k => k.Hits(rr, 0))) Rug(mid, hx, hz);
         }
         else if (zx1 > zx0 && zz1 > zz0)
         {
@@ -1516,8 +2028,8 @@ public class Level
             int n = len >= 16 && th.Centre is not (Centre.Dining or Centre.Billiard or Centre.Dinosaur or Centre.Sarcophagus or Centre.Statue or Centre.Bullion or Centre.Tree) ? 2 : 1;
             for (int k = 0; k < n; k++) Group(th.Centre, n == 1 ? mid : mid + ax * (k == 0 ? -1 : 1) * len / 4, longX, n == 1 ? len : len / 2, ++group);
         }
-        // Museum galleries keep a dim night light burning in a hanging lantern.
-        if (Museum)
+        // Museum galleries keep a dim night light burning in a hanging lantern (not over the stairs).
+        if (Museum && !room.Stair)
         {
             var lc = room.Centre + new Vector3(0, 0, 0);
             Vis(Shape.Cylinder, lc + new Vector3(0, 14, 0), new(.08f, 2, .08f), 0x2A2A2AFF);
@@ -1665,17 +2177,55 @@ public class Level
             case Piece.Tree: Tree(c, o); break;
             case Piece.Sack: Sack(c, o); break;
             case Piece.RockingHorse: RockingHorse(c, o); break;
+            case Piece.WineRack: WineRack(c, o); break;
+            case Piece.Trunk: Trunk(c, o); break;
         }
+    }
+
+    /// <summary>A wine rack: shelves of bottles lying necks out, with room on top.</summary>
+    void WineRack(Vector3 c, int o)
+    {
+        uint w = Pick(Woods); const float a = 2.7f, z0 = -1.1f, z1 = 1.1f, H = 7.2f;
+        LB(c, o, -a, 0, z0, a, H, z0 + .2f, Shade(w, .6f));
+        LB(c, o, -a, 0, z0 + .2f, -a + .3f, H, z1, w); LB(c, o, a - .3f, 0, z0 + .2f, a, H, z1, w);
+        LB(c, o, -a + .3f, H - .3f, z0 + .2f, a - .3f, H, z1, Shade(w, 1.1f));
+        var lie = o % 2 == 0 ? new Vector3(90, 0, 0) : new Vector3(0, 0, 90);
+        uint[] glass = { 0x2E4A2AFF, 0x4A1E24FF, 0x3A3420FF, 0x5A2A3AFF };
+        for (int s = 0; s < 3; s++)
+        {
+            float y = s * 2.25f;
+            LB(c, o, -a + .3f, y, z0 + .2f, a - .3f, y + .25f, z1, Shade(w, .9f));
+            for (float x = -a + .72f; x < a - .5f; x += .64f)
+            {
+                if (rng.Next(9) == 0) continue; // the odd gap where a bottle's been drunk
+                uint g = Pick(glass);
+                Vis(Shape.Cylinder, L(c, o, x, y + .58f, -.05f), new(.55f, 1.7f, .55f), g, rot: lie);
+                Vis(Shape.Cylinder, L(c, o, x, y + .58f, .95f), new(.22f, .5f, .22f), g, rot: lie);
+                Vis(Shape.Sphere, L(c, o, x, y + .58f, 1.2f), new(.24f, .24f, .24f), 0x8A6A3AFF);
+            }
+        }
+        Spot(c, o, -1.4f, H, 0); Spot(c, o, 1.4f, H, 0);
+    }
+
+    /// <summary>An old travelling trunk: brass corners and straps, and something left on its lid.</summary>
+    void Trunk(Vector3 c, int o)
+    {
+        uint w = Pick(new uint[] { 0x5A3A24FF, 0x3A4A5AFF, 0x6A2A2AFF, 0x4A5A3AFF }); const float a = 2.2f, z0 = -1.3f, z1 = 1.3f, h = 2.2f;
+        LB(c, o, -a, 0, z0, a, h, z1, w);
+        LB(c, o, -a - .05f, h, z0 - .05f, a + .05f, h + .4f, z1 + .05f, Shade(w, 1.2f));
+        foreach (float x in new[] { -1.3f, 1.3f }) Prims.Add(new Prim(Shape.Box, L(c, o, x, (h + .4f) / 2, 0), Sz(o, .3f, h + .5f, z1 - z0 + .2f), 0xB98B3EFF));
+        Prims.Add(new Prim(Shape.Box, L(c, o, 0, h - .5f, z1 + .06f), Sz(o, .5f, .5f, .12f), 0xE2B34CFF));
+        Spot(c, o, -1, h + .4f, 0); Spot(c, o, 1, h + .4f, 0);
     }
 
     void Rug(Vector3 c, float hx, float hz)
     {
         // Rugs lie at the same height, so two that overlapped would flicker into each other; skip any that would
         // overlap another rug or the vent grate.
-        if (Rugs.Any(r => r.x0 < c.X + hx && r.x1 > c.X - hx && r.z0 < c.Z + hz && r.z1 > c.Z - hz)) return;
-        if (MathF.Abs(Vent.X - c.X) < hx + 1.6f && MathF.Abs(Vent.Z - c.Z) < hz + 1.6f) return;
+        if (Rugs.Any(r => MathF.Abs(r.y) < .5f && r.x0 < c.X + hx && r.x1 > c.X - hx && r.z0 < c.Z + hz && r.z1 > c.Z - hz)) return; // (other storeys' are already in place, well away)
+        if (cur == Main && MathF.Abs(Vent.X - c.X) < hx + 1.6f && MathF.Abs(Vent.Z - c.Z) < hz + 1.6f) return;
         uint col = Pick(Cloths);
-        Rugs.Add((c.X - hx, c.Z - hz, c.X + hx, c.Z + hz));
+        Rugs.Add((c.X - hx, c.Z - hz, c.X + hx, c.Z + hz, 0));
         Vis(Shape.Box, new(c.X, .02f, c.Z), new(hx * 2, .08f, hz * 2), Shade(col, .75f));
         Vis(Shape.Box, new(c.X, .05f, c.Z), new(hx * 2 - .5f, .08f, hz * 2 - .5f), 0xD8B878FF);
         Vis(Shape.Box, new(c.X, .08f, c.Z), new(hx * 2 - .8f, .08f, hz * 2 - .8f), col);
@@ -2472,8 +3022,8 @@ public class Level
         return best;
     }
     public bool Sees(Vector3 a, Vector3 b, bool throughGlass = false) { var d = b - a; float l = d.Length(); return l < .01f || Ray(a, d / l, l, throughGlass) >= l - .02f; }
-    public bool OnRug(Vector3 p) { foreach (var r in Rugs) if (p.X > r.x0 && p.X < r.x1 && p.Z > r.z0 && p.Z < r.z1) return p.Y < .3f; return false; }
-    /// <summary>True once through an outside wall.</summary>
+    public bool OnRug(Vector3 p) { foreach (var r in Rugs) if (p.X > r.x0 && p.X < r.x1 && p.Z > r.z0 && p.Z < r.z1 && p.Y > r.y - .5f && p.Y < r.y + 3) return p.Y < r.y + .3f; return false; }
+    /// <summary>True once through an outside wall (on any storey).</summary>
     public bool Inside(Vector3 p) => p.X > 0 && p.X < W && p.Z > 0 && p.Z < HouseD;
     /// <summary>What to call a spot in the grounds.</summary>
     public string OutsideName(Vector3 p) => Site switch
@@ -2483,20 +3033,25 @@ public class Level
         _ => p.Z > HouseD ? "Front garden" : p.Z < 0 ? "Back garden" : "Side garden",
     };
     public Room? RoomAt(Vector3 p) { foreach (var r in Rooms) if (r.Contains(p, .3f)) return r; return null; }
-    public static Vector3 RandomPoint(Random r, Room room) => new(room.X0 + 2 + r.NextSingle() * (room.X1 - room.X0 - 4), 0, room.Z0 + 2 + r.NextSingle() * (room.Z1 - room.Z0 - 4));
+    public static Vector3 RandomPoint(Random r, Room room) => new(room.X0 + 2 + r.NextSingle() * (room.X1 - room.X0 - 4), room.Y, room.Z0 + 2 + r.NextSingle() * (room.Z1 - room.Z0 - 4));
 
     // ---- navigation ----------------------------------------------------------------------
-    public bool Free(int x, int z) => x >= 0 && z >= 0 && x < Gw && z < Gd && !Blocked[x, z];
-    bool Free(int x, int z, bool tall) => x >= 0 && z >= 0 && x < Gw && z < Gd && !(tall ? TallBlocked : Blocked)[x, z];
+    // Each walking grid has a layer of cells per storey; the flights of stairs join the layers. A vacuum keeps to its own
+    // storey; people and cats go up and down the stairs.
+    /// <summary>Open floor for a vacuum: ground-floor cell (x, z), a cell on a given storey, or under a point.</summary>
+    public bool Free(int x, int z) => vacNav.Free(Main.Index, x, z);
+    public bool Free(int f, int x, int z) => vacNav.Free(f, x, z);
+    public bool Free(Vector3 p) => vacNav.Free(StoreyAt(p.Y), vacNav.X(p.X), vacNav.Z(p.Z));
 
     /// <summary>Blocks little enclosed patches of floor (under a dining table ringed by chairs, say) that a vacuum could
     /// never drive to, so it never picks one as a goal. Anything bigger is left alone for the self-test to report.</summary>
-    void FillPockets(int max)
+    static void FillPockets(bool[,] blocked, int max)
     {
-        var seen = new bool[Gw, Gd]; var q = new Queue<(int, int)>(); var comp = new List<(int x, int z)>();
-        for (int x0 = 0; x0 < Gw; x0++) for (int z0 = 0; z0 < Gd; z0++)
+        int w = blocked.GetLength(0), d = blocked.GetLength(1);
+        var seen = new bool[w, d]; var q = new Queue<(int, int)>(); var comp = new List<(int x, int z)>();
+        for (int x0 = 0; x0 < w; x0++) for (int z0 = 0; z0 < d; z0++)
         {
-            if (Blocked[x0, z0] || seen[x0, z0]) continue;
+            if (blocked[x0, z0] || seen[x0, z0]) continue;
             comp.Clear(); seen[x0, z0] = true; q.Enqueue((x0, z0));
             while (q.TryDequeue(out var c))
             {
@@ -2504,95 +3059,113 @@ public class Level
                 foreach (var (dx, dz) in new[] { (1, 0), (-1, 0), (0, 1), (0, -1) })
                 {
                     int x = c.Item1 + dx, z = c.Item2 + dz;
-                    if (Free(x, z) && !seen[x, z]) { seen[x, z] = true; q.Enqueue((x, z)); }
+                    if (x >= 0 && z >= 0 && x < w && z < d && !blocked[x, z] && !seen[x, z]) { seen[x, z] = true; q.Enqueue((x, z)); }
                 }
             }
-            if (comp.Count < max) foreach (var (x, z) in comp) Blocked[x, z] = true;
+            if (comp.Count < max) foreach (var (x, z) in comp) blocked[x, z] = true;
         }
     }
-    public Vector3 NearestFree(Vector3 p, bool tall = false)
+    NavGrid Grid(bool tall) => tall ? tallNav : vacNav;
+    /// <summary>The nearest open floor to a point, on the storey it's on (or the one given).</summary>
+    public Vector3 NearestFree(Vector3 p, bool tall = false, int floor = -1)
     {
-        float best = 1e9f; Vector3 r = p; var grid = tall ? TallBlocked : Blocked;
-        for (int x = 0; x < Gw; x++) for (int z = 0; z < Gd; z++) if (!grid[x, z])
-        {
-            float d = (x + .5f - p.X) * (x + .5f - p.X) + (z + .5f - p.Z) * (z + .5f - p.Z);
-            if (d < best) { best = d; r = new(x + .5f, 0, z + .5f); }
-        }
-        return r;
+        var g = Grid(tall); int i = g.Near(floor >= 0 ? floor : StoreyAt(p.Y), p);
+        return i < 0 ? p : g.At(i, this);
     }
+    /// <summary>A walk on the vacuum's grid (or the person's, if tall), kept to one storey if floor is given.</summary>
+    public List<Vector3> Path(Vector3 from, Vector3 to, bool tall = false, int floor = -1) => Route(Grid(tall), from, to, floor);
 
     // ---- the cat's grid -------------------------------------------------------------------
-    public bool CatFree(int x, int z) => x >= 0 && z >= 0 && x < Cw && z < Cd && !CatBlocked[x, z];
-    public bool CatFree(Vector3 p) => CatFree((int)MathF.Floor(p.X - MinX), (int)MathF.Floor(p.Z - MinZ));
-    Vector3 CatCell(int x, int z) => new(MinX + x + .5f, 0, MinZ + z + .5f);
-    /// <summary>The nearest free cell, searched in rings outwards.</summary>
-    public Vector3 CatNearestFree(Vector3 p)
+    public bool CatFree(int x, int z) => catNav.Free(Main.Index, x, z);
+    public bool CatFree(Vector3 p) => catNav.Free(StoreyAt(p.Y), catNav.X(p.X), catNav.Z(p.Z));
+    /// <summary>The nearest free cell, on the storey the point is on.</summary>
+    public Vector3 CatNearestFree(Vector3 p) { int i = catNav.Near(StoreyAt(p.Y), p); return i < 0 ? p : catNav.At(i, this); }
+    public List<Vector3> CatPath(Vector3 from, Vector3 to) => Route(catNav, from, to, -1);
+    /// <summary>Areas the cat makes its rounds of: every room on every storey, plus the front garden, both sides and the back.</summary>
+    public List<(string Name, float X0, float Z0, float X1, float Z1, float Y)> CatZones()
     {
-        int cx = (int)MathF.Floor(p.X - MinX), cz = (int)MathF.Floor(p.Z - MinZ);
-        for (int r = 0; r < Math.Max(Cw, Cd); r++)
-        {
-            float best = 1e9f; Vector3 res = default;
-            for (int x = cx - r; x <= cx + r; x++) for (int z = cz - r; z <= cz + r; z++)
-            {
-                if (Math.Max(Math.Abs(x - cx), Math.Abs(z - cz)) != r || !CatFree(x, z)) continue;
-                var c = CatCell(x, z); float d = Vector2.DistanceSquared(new(c.X, c.Z), new(p.X, p.Z)); if (d < best) { best = d; res = c; }
-            }
-            if (best < 1e9f) return res;
-        }
-        return p;
-    }
-    public List<Vector3> CatPath(Vector3 from, Vector3 to)
-    {
-        var s = CatNearestFree(from); var g = CatNearestFree(to);
-        int Ix(Vector3 v) => (int)MathF.Floor(v.X - MinX) + (int)MathF.Floor(v.Z - MinZ) * Cw;
-        int si = Ix(s), gi = Ix(g), n = Cw * Cd;
-        var cost = new float[n]; Array.Fill(cost, 1e9f); var prev = new int[n]; Array.Fill(prev, -1);
-        var q = new PriorityQueue<int, float>(); cost[si] = 0; q.Enqueue(si, 0);
-        while (q.TryDequeue(out int c, out _) && c != gi)
-        {
-            int cx = c % Cw, cz = c / Cw;
-            for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++)
-            {
-                if ((dx | dz) == 0 || !CatFree(cx + dx, cz + dz) || !CatFree(cx + dx, cz) || !CatFree(cx, cz + dz)) continue;
-                int m = cx + dx + (cz + dz) * Cw; float nc = cost[c] + (dx != 0 && dz != 0 ? 1.414f : 1);
-                if (nc >= cost[m]) continue;
-                cost[m] = nc; prev[m] = c; q.Enqueue(m, nc + Vector2.Distance(new(cx + dx, cz + dz), new(gi % Cw, gi / Cw)));
-            }
-        }
-        var path = new List<Vector3>(); if (gi != si && prev[gi] < 0) return path;
-        for (int c = gi; c >= 0; c = prev[c]) path.Add(CatCell(c % Cw, c / Cw));
-        path.Reverse(); return path;
-    }
-    /// <summary>Areas the cat makes its rounds of: every room, plus the front garden, both sides and the back.</summary>
-    public List<(string Name, float X0, float Z0, float X1, float Z1)> CatZones()
-    {
-        var l = Rooms.Select(r => (r.Name, r.X0, r.Z0, r.X1, r.Z1)).ToList();
-        l.Add((OutsideName(new(W / 2, 0, D - 1)), MinX + 2, HouseD + 2, MaxX - 2, D - 2));
-        l.Add((OutsideName(new(W / 2, 0, -5)), MinX + 2, MinZ + 2, MaxX - 2, -2));
-        l.Add(("West side", MinX + 2, 0, -2, HouseD));
-        l.Add(("East side", W + 2, 0, MaxX - 2, HouseD));
+        var l = Rooms.Select(r => (r.Name, r.X0, r.Z0, r.X1, r.Z1, r.Y)).ToList();
+        l.Add((OutsideName(new(W / 2, 0, D - 1)), MinX + 2, HouseD + 2, MaxX - 2, D - 2, 0));
+        l.Add((OutsideName(new(W / 2, 0, -5)), MinX + 2, MinZ + 2, MaxX - 2, -2, 0));
+        l.Add(("West side", MinX + 2, 0, -2, HouseD, 0));
+        l.Add(("East side", W + 2, 0, MaxX - 2, HouseD, 0));
         return l;
     }
 
-    public List<Vector3> Path(Vector3 from, Vector3 to, bool tall = false)
+    /// <summary>The shortest walk on a grid from one point to another, up and down the stairs as needed (or kept to one
+    /// storey). The first point is where it starts (a cell, or the spot part-way up a flight), then a point per cell, with
+    /// walking points up or down each flight on the way. Empty if there's no way there.</summary>
+    List<Vector3> Route(NavGrid g, Vector3 from, Vector3 to, int only)
     {
-        var s = NearestFree(from, tall); var g = NearestFree(to, tall);
-        int si = (int)s.X + (int)s.Z * Gw, gi = (int)g.X + (int)g.Z * Gw, n = Gw * Gd;
-        var cost = new float[n]; Array.Fill(cost, 1e9f); var prev = new int[n]; Array.Fill(prev, -1);
-        var q = new PriorityQueue<int, float>(); cost[si] = 0; q.Enqueue(si, 0);
-        while (q.TryDequeue(out int c, out _) && c != gi)
+        var res = new List<Vector3>(); int k = g.Kind;
+        // Starting or finishing part-way up a flight: off (or on) it at either end, whichever works out better.
+        var sf = only < 0 ? FlightAt(from) : null; var tf = only < 0 ? FlightAt(to) : null;
+        if (sf != null && sf == tf) { res.Add(from); res.AddRange(sf.Walk(sf.Along(from), sf.Along(to))); return res; }
+        var starts = new List<(int cell, float cost, bool up)>();
+        if (sf != null)
         {
-            int cx = c % Gw, cz = c / Gw;
+            float t = sf.T(from);
+            if (sf.FootCell[k] >= 0) starts.Add((sf.FootCell[k], t * sf.Len + 2, false));
+            if (sf.ExitCell[k] >= 0) starts.Add((sf.ExitCell[k], (1 - t) * sf.Len + 2, true));
+        }
+        else { int s = g.Near(only >= 0 ? only : StoreyAt(from.Y), from); if (s >= 0) starts.Add((s, 0, false)); }
+        var goals = new List<(int cell, float cost, bool up)>();
+        if (tf != null)
+        {
+            float t = tf.T(to);
+            if (tf.FootCell[k] >= 0) goals.Add((tf.FootCell[k], t * tf.Len + 2, true));
+            if (tf.ExitCell[k] >= 0) goals.Add((tf.ExitCell[k], (1 - t) * tf.Len + 2, false));
+        }
+        else { int e = g.Near(only >= 0 ? only : StoreyAt(to.Y), to); if (e >= 0) goals.Add((e, 0, false)); }
+        if (starts.Count == 0 || goals.Count == 0) return res;
+
+        int layer = g.W * g.D, n = g.B.Length * layer;
+        var cost = new float[n]; Array.Fill(cost, 1e9f); var prev = new int[n]; Array.Fill(prev, -1); var origin = new int[n];
+        var gp = goals.Select(q => { var p = g.At(q.cell, this); return new Vector2(p.X, p.Z); }).ToArray();
+        float H(int i) { var p = g.At(i, this); var v = new Vector2(p.X, p.Z); float b = 1e9f; foreach (var e in gp) b = MathF.Min(b, Vector2.Distance(v, e)); return b; }
+        var q = new PriorityQueue<int, float>();
+        for (int i = 0; i < starts.Count; i++) { var s = starts[i]; if (s.cost < cost[s.cell]) { cost[s.cell] = s.cost; origin[s.cell] = i; q.Enqueue(s.cell, s.cost + H(s.cell)); } }
+        int bestGoal = -1, bestG = -1; float bestTotal = 1e9f;
+        void Relax(int from2, int to2, float c2) { if (c2 < cost[to2]) { cost[to2] = c2; prev[to2] = from2; origin[to2] = origin[from2]; q.Enqueue(to2, c2 + H(to2)); } }
+        while (q.TryDequeue(out int c, out float pri))
+        {
+            if (pri >= bestTotal) break;
+            for (int gi = 0; gi < goals.Count; gi++) if (goals[gi].cell == c && cost[c] + goals[gi].cost < bestTotal) { bestTotal = cost[c] + goals[gi].cost; bestGoal = c; bestG = gi; }
+            int f = c / layer, r = c % layer, cx = r % g.W, cz = r / g.W;
             for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++)
             {
-                if ((dx | dz) == 0 || !Free(cx + dx, cz + dz, tall) || !Free(cx + dx, cz, tall) || !Free(cx, cz + dz, tall)) continue;
-                int m = cx + dx + (cz + dz) * Gw; float nc = cost[c] + (dx != 0 && dz != 0 ? 1.414f : 1);
-                if (nc >= cost[m]) continue;
-                cost[m] = nc; prev[m] = c; q.Enqueue(m, nc + Vector2.Distance(new(cx + dx, cz + dz), new(gi % Gw, gi / Gw)));
+                if ((dx | dz) == 0 || !g.Free(f, cx + dx, cz + dz) || !g.Free(f, cx + dx, cz) || !g.Free(f, cx, cz + dz)) continue;
+                Relax(c, g.Ix(f, cx + dx, cz + dz), cost[c] + (dx != 0 && dz != 0 ? 1.414f : 1));
+            }
+            if (only < 0) foreach (var fl in Flights)
+            {
+                // Up or down a flight: its length, its foot and landing, and a little more for the climb.
+                if (fl.FootCell[k] == c && fl.ExitCell[k] >= 0) Relax(c, fl.ExitCell[k], cost[c] + fl.Len + 7.4f);
+                else if (fl.ExitCell[k] == c && fl.FootCell[k] >= 0) Relax(c, fl.FootCell[k], cost[c] + fl.Len + 7.4f);
             }
         }
-        var path = new List<Vector3>(); if (gi != si && prev[gi] < 0) return path;
-        for (int c = gi; c >= 0; c = prev[c]) path.Add(new(c % Gw + .5f, 0, c / Gw + .5f));
-        path.Reverse(); return path;
+        if (bestGoal < 0) return res;
+        var cells = new List<int>(); for (int c = bestGoal; c >= 0; c = prev[c]) cells.Add(c); cells.Reverse();
+        if (sf != null)
+        {   // off the flight it's on first
+            bool up = starts[origin[cells[0]]].up;
+            res.Add(from); res.AddRange(sf.Walk(sf.Along(from), up ? sf.End + sf.Dir * .6f : sf.Bot - sf.Dir * .6f));
+        }
+        for (int i = 0; i < cells.Count; i++)
+        {
+            if (i > 0 && cells[i] / layer != cells[i - 1] / layer)
+            {   // up or down the stairs between these two cells
+                var fl = Flights.First(f => (f.FootCell[k] == cells[i - 1] && f.ExitCell[k] == cells[i]) || (f.ExitCell[k] == cells[i - 1] && f.FootCell[k] == cells[i]));
+                bool up = fl.FootCell[k] == cells[i - 1];
+                res.AddRange(up ? fl.Walk(fl.Bot - fl.Dir * .6f, fl.End + fl.Dir * .6f) : fl.Walk(fl.End + fl.Dir * .6f, fl.Bot - fl.Dir * .6f));
+            }
+            res.Add(g.At(cells[i], this));
+        }
+        if (tf != null)
+        {   // and on to the spot part-way up the flight it's going to
+            bool up = goals[bestG].up;
+            res.AddRange(tf.Walk(up ? tf.Bot - tf.Dir * .6f : tf.End + tf.Dir * .6f, tf.Along(to)));
+        }
+        return res;
     }
 }

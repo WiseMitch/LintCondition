@@ -195,9 +195,10 @@ public class Player
         foreach (var vac in w.Vacuums)
         {
             var d = new Vector2(Pos.X - vac.Pos.X, Pos.Z - vac.Pos.Z);
-            if (d.Length() < Vacuum.Radius + .15f && before.Y >= Vacuum.Top - .15f && Pos.Y <= Vacuum.Top + .02f && Vel.Y <= 0)
+            float vt = vac.Pos.Y + Vacuum.Top;
+            if (d.Length() < Vacuum.Radius + .15f && before.Y >= vt - .15f && Pos.Y <= vt + .02f && Pos.Y > vac.Pos.Y - .5f && Vel.Y <= 0)
             {
-                Pos.Y = Vacuum.Top; Vel.Y = 0; Grounded = true; Riding = vac;
+                Pos.Y = vt; Vel.Y = 0; Grounded = true; Riding = vac;
                 // Land on the red button on its back (a hop will do) or drop on it anywhere from high up, and it reboots.
                 bool button = fall < -2f && Vector2.Distance(new(Pos.X, Pos.Z), new(vac.Button.X, vac.Button.Z)) < Vacuum.ButtonR + R * .6f;
                 if ((button || fall < -8.5f) && vac.Stun <= 0) { vac.Stun = 6; vac.Alert = 0; Vel.Y = 7; Grounded = false; Riding = null; w.Emit(Ev.Stomp, vac.Pos, "Vacuum rebooting", Id); }
@@ -260,6 +261,8 @@ public class Vacuum
     public const float Radius = 1.2f, Top = .58f, ModelTop = .95f;
     public enum Mode { Patrol, Investigate, Chase, Search }
     public Mode State; public Vector3 Pos, Delta; public float Yaw, Stun, Alert, Timer, Spin; public bool Sucking;
+    /// <summary>The storey it keeps to: vacuums don't do stairs.</summary>
+    public int Floor;
     List<Vector3> path = new(); int at; float repath; Player? prey; Vector3 lastSeen;
     public Vector3 Fwd => new(MathF.Sin(Yaw), 0, MathF.Cos(Yaw));
     public Vector3 Eye => Pos + new Vector3(0, .42f, 0) + Fwd * .9f;
@@ -270,11 +273,11 @@ public class Vacuum
 
     public void Hear(World w, Vector3 p)
     {
-        if (Stun > 0 || Jammed != null || State == Mode.Chase) return;
+        if (Stun > 0 || Jammed != null || State == Mode.Chase || w.Level.StoreyAt(p.Y) != Floor) return;
         if (State == Mode.Patrol) w.Emit(Ev.Lost, Pos, "?");
         State = Mode.Investigate; Timer = 9; Go(w, p);
     }
-    void Go(World w, Vector3 p) { path = w.Level.Path(Pos, p); at = path.Count > 1 ? 1 : 0; }
+    void Go(World w, Vector3 p) { path = w.Level.Path(Pos, p, floor: Floor); at = path.Count > 1 ? 1 : 0; }
 
     /// <summary>The loot it's choked on: it sits dead until the maid or guard comes and fixes it.</summary>
     public Loot? Jammed;
@@ -318,7 +321,7 @@ public class Vacuum
         foreach (var p in w.Players) if (p.Active && !w.InVent(p) && p.Riding != this)
         {
             var d = p.Centre - Eye; float dist = d.Length(); var flat = new Vector3(d.X, 0, d.Z);
-            if (dist > Range || d.Y > 3.2f) continue;
+            if (dist > Range || d.Y > 3.2f || d.Y < -4) continue;
             float cos = flat.Length() < .01f ? 1 : Vector3.Dot(Vector3.Normalize(flat), Fwd);
             if (cos < CosHalf && dist > 2.2f) continue;
             if (!w.Level.Sees(Eye, p.Centre)) continue;
@@ -337,7 +340,7 @@ public class Vacuum
         switch (State)
         {
             case Mode.Patrol:
-                if (at >= path.Count) Go(w, Level.RandomPoint(w.Rng, w.Level.Rooms[w.Rng.Next(w.Level.Rooms.Count)]));
+                if (at >= path.Count) { var mine = w.Level.Storeys[Floor].Rooms; Go(w, Level.RandomPoint(w.Rng, mine[w.Rng.Next(mine.Count)])); }
                 break;
             case Mode.Investigate:
                 speed = 5; Timer -= dt;
@@ -372,10 +375,10 @@ public class Vacuum
         // Loot lying on the floor (not on display) gets hoovered up, and jams it.
         NoSuck -= dt;
         if (NoSuck <= 0) foreach (var l in w.Loots)
-            if (l.Loose && l.Pos.Y < Top + .3f && l.Missing && new Vector2(l.Pos.X - Pos.X, l.Pos.Z - Pos.Z).Length() < Radius + .1f)
+            if (l.Loose && l.Pos.Y < Pos.Y + Top + .3f && l.Pos.Y > Pos.Y - .5f && l.Missing && new Vector2(l.Pos.X - Pos.X, l.Pos.Z - Pos.Z).Length() < Radius + .1f)
             { Jam(w, l); Delta = Pos - start; return; }
 
-        foreach (var p in w.Players) if (p.Active && !w.InVent(p) && p.Riding != this && p.Pos.Y < Top - .25f) // down at floor level, not coming in to land on its back
+        foreach (var p in w.Players) if (p.Active && !w.InVent(p) && p.Riding != this && p.Pos.Y < Pos.Y + Top - .25f && p.Pos.Y > Pos.Y - .5f) // down at floor level, not coming in to land on its back
         {
             var d = new Vector3(Pos.X - p.Pos.X, 0, Pos.Z - p.Pos.Z); float dist = d.Length();
             // Hiding under furniture doesn't help here: the vacuum fits under sofas, armchairs and benches too.
@@ -400,7 +403,7 @@ public class Duster
         if (Swoop > 0 && prey != null)
         {
             Swoop -= dt; var to = prey.Centre - Pos; float d = to.Length();
-            if (!prey.Active || w.InVent(prey) || prey.Pos.Y < 1.5f || !Room.Contains(prey.Pos, -.5f)) Swoop = 0;
+            if (!prey.Active || w.InVent(prey) || prey.Pos.Y < Room.Y + 1.5f || !Room.Contains(prey.Pos, -.5f)) Swoop = 0;
             else
             {
                 Pos += to / MathF.Max(d, .01f) * MathF.Min(d, 7.5f * dt); Yaw = MathF.Atan2(to.X, to.Z);
@@ -416,7 +419,7 @@ public class Duster
         else { Pos += Vector3.Normalize(g) * 3.2f * dt; Yaw = World.TurnTo(Yaw, MathF.Atan2(g.X, g.Z), 2 * dt); }
         Player? seen = null;
         if (Rest <= 0) foreach (var p in w.Players)
-            if (p.Active && p.Pos.Y > 2.3f && Room.Contains(p.Pos, -.5f) && Vector3.Distance(p.Centre, Pos) < Range && w.Level.Sees(Pos, p.Centre)) seen = p;
+            if (p.Active && p.Pos.Y > Room.Y + 2.3f && Room.Contains(p.Pos, -.5f) && Vector3.Distance(p.Centre, Pos) < Range && w.Level.Sees(Pos, p.Centre)) seen = p;
         Alert = Math.Clamp(Alert + dt * (seen == null ? -.5f : seen.Creeping ? .35f : .8f), 0, 1);
         if (seen != null && Alert >= 1) { prey = seen; Swoop = 3; w.Emit(Ev.Spotted, Pos, "!"); }
     }
@@ -508,7 +511,7 @@ public class Human
         }
         if (seen != null && State != Mode.Swing)
         {
-            float bulk = 1 + seen.Weight * .05f, perch = seen.Pos.Y > 2.5f ? 1.3f : 1;
+            float bulk = 1 + seen.Weight * .05f, perch = seen.Pos.Y - Pos.Y > 2.5f ? 1.3f : 1;
             float rate = (seen.Creeping ? .45f : 1f) * bulk * perch * (1.5f - best / Range) * w.Sharp * Wary;
             Alert = MathF.Min(1, Alert + rate * dt); lastSeen = seen.Pos;
             if (Alert >= 1 && State != Mode.Chase) { State = Mode.Chase; prey = seen; repath = 0; w.Emit(Ev.Spotted, Pos, Guard ? "Hey! Stop right there!" : Elf ? "Naughty list! Naughty list!" : "Shoo! Shoo!"); }
@@ -521,7 +524,7 @@ public class Human
         {
             case Mode.Patrol:
                 // A stray spotted on the way takes priority over the sweep.
-                if (Carrying == null && Pick() != null) { NextJob(w); break; }
+                if (Carrying == null && Pick(w) != null) { NextJob(w); break; }
                 if (at >= path.Count)
                 {   // Arrived: stop a while to dust (or shine the torch round), then on to the next job.
                     State = Mode.Pause; Timer = 2f + w.Rng.NextSingle() * 2.5f;
@@ -555,7 +558,7 @@ public class Human
             case Mode.Return:
                 speed = Guard ? 3.6f : 3.2f;
                 if (Carrying == null) { State = Mode.Pause; Timer = .5f; break; }
-                if (at >= path.Count) { State = Mode.Place; Timer = 1.1f; ReachHigh = Math.Clamp((Carrying.Home.Y - 2) / 9, 0, 1); }
+                if (at >= path.Count) { State = Mode.Place; Timer = 1.1f; ReachHigh = Math.Clamp((Carrying.Home.Y - Pos.Y - 2) / 9, 0, 1); }
                 break;
             case Mode.Place:
                 Timer -= dt;
@@ -613,7 +616,7 @@ public class Human
                 if (Timer <= 0 || prey == null || !Hunts(w, prey)) { State = Mode.Search; Timer = 3; Alert = 0; w.Emit(Ev.Lost, Pos, "?"); break; }
                 // Close enough and low enough to reach: wind up a swing.
                 var to = prey.Pos - Pos; float flat = new Vector2(to.X, to.Z).Length();
-                if (Cool <= 0 && flat < Reach && prey.Pos.Y < 6 && w.Level.Sees(Eye, prey.Centre)) { State = Mode.Swing; Swing = 0; }
+                if (Cool <= 0 && flat < Reach && prey.Pos.Y - Pos.Y < 6 && prey.Pos.Y - Pos.Y > -2 && w.Level.Sees(Eye, prey.Centre)) { State = Mode.Swing; Swing = 0; }
                 break;
             case Mode.Swing:
                 Swing += dt;
@@ -641,13 +644,14 @@ public class Human
                 float align = MathF.Max(0, MathF.Cos(World.Wrap(want - Yaw)));
                 Speed += (speed * align * align - Speed) * (1 - MathF.Exp(-4 * dt)); going = true;
                 moved = MathF.Min(d, Speed * dt); Pos += to / d * moved;
+                Pos.Y += (goal.Y - Pos.Y) * MathF.Min(1, moved / d); // up or down the stairs
             }
         }
         if (!going) Speed += (0 - Speed) * (1 - MathF.Exp(-7 * dt));
         Animate(w, dt, yaw0, moved);
 
         // Nobody walks through a person: bunnies at foot height get shoved aside.
-        foreach (var p in w.Players) if (p.Active && p.Pos.Y < Height - .5f)
+        foreach (var p in w.Players) if (p.Active && p.Pos.Y < Pos.Y + Height - .5f && p.Pos.Y > Pos.Y - 1)
         {
             var d = new Vector2(p.Pos.X - Pos.X, p.Pos.Z - Pos.Z); float dist = d.Length(), min = R + Player.R;
             if (dist < min)
@@ -735,7 +739,7 @@ public class Human
     }
     bool searchLong;
     /// <summary>The nearest stray they know of and can reach: on the floor or a surface, not up on a high shelf.</summary>
-    Loot? Pick() => known.Where(l => l.Astray && !unreachable.Contains(l) && l.Pos.Y < 6.5f).OrderBy(l => Vector3.DistanceSquared(l.Pos, Pos)).FirstOrDefault();
+    Loot? Pick(World w) => known.Where(l => l.Astray && !unreachable.Contains(l) && l.Pos.Y - w.Level.BaseAt(l.Pos.Y) < 6.5f).OrderBy(l => Vector3.DistanceSquared(l.Pos, Pos)).FirstOrDefault();
     void GiveUp() { if (target != null) unreachable.Add(target); target = null; State = Mode.Pause; Timer = .8f; }
 
     /// <summary>Put back what's in hand; else fetch the nearest known stray; else sweep on to the room checked least recently.</summary>
@@ -744,13 +748,13 @@ public class Human
         if (Carrying != null)
         {
             State = Mode.Return; Go(w, w.Level.NearestFree(Carrying.Home, true));
-            if (path.Count == 0) { State = Mode.Place; Timer = 1.1f; ReachHigh = Math.Clamp((Carrying.Home.Y - 2) / 9, 0, 1); }
+            if (path.Count == 0) { State = Mode.Place; Timer = 1.1f; ReachHigh = Math.Clamp((Carrying.Home.Y - Pos.Y - 2) / 9, 0, 1); }
             return;
         }
         // A choked vacuum comes before tidying.
         if (Fixing?.Jammed == null) Fixing = w.Vacuums.Where(v => v.Jammed != null && !cantFix.Contains(v)).OrderBy(v => Vector3.DistanceSquared(v.Pos, Pos)).FirstOrDefault();
         if (Fixing != null) { StartFix(); return; }
-        target = Pick();
+        target = Pick(w);
         if (target != null) { State = Mode.Fetch; repath = 0; path.Clear(); at = 0; return; }
         var here = w.Level.RoomAt(Pos);
         var next = w.Level.Rooms.Where(r => r != here).DefaultIfEmpty(here ?? w.Level.Rooms[0])
@@ -767,7 +771,7 @@ public class Human
         {
             if (!Hunts(w, p)) continue;
             var to = p.Pos - Pos; var flat = new Vector3(to.X, 0, to.Z); float d = flat.Length();
-            if (d > Reach + .5f || p.Pos.Y > 6.5f || (d > 1 && Vector3.Dot(flat / d, Fwd) < .25f)) continue;
+            if (d > Reach + .5f || p.Pos.Y - Pos.Y > 6.5f || p.Pos.Y - Pos.Y < -2 || (d > 1 && Vector3.Dot(flat / d, Fwd) < .25f)) continue;
             var k = d > .01f ? flat / d : Fwd;
             w.Hit(p, k * 12 + new Vector3(0, 7, 0), "the " + Name, Ev.Peck, 16);
         }
@@ -785,8 +789,10 @@ public class Human
 public class Cat
 {
     public enum Mode { Prowl, Sit, Search, Stalk, Chase, Pounce, Watch, Groom }
-    /// <summary>Pos.Y is the height of whatever it's standing on: 0 on the floor, more up on the furniture.</summary>
+    /// <summary>Pos.Y is the height of whatever it's standing on: Base on the floor, more up on the furniture.</summary>
     public Mode State; public Vector3 Pos; public float Yaw, Alert, Timer;
+    /// <summary>The height of the floor it's walking on: its storey's, or partway up the stairs.</summary>
+    public float Base;
     /// <summary>Coat colour (0 ginger, 1 black, 2 grey, 3 cream), and eased animation state: walking speed, how much stride is in
     /// the legs, stride phase, turn rate, height of a sill or step underfoot, the current leap's progress, length and extra
     /// height, and how far down in a stalking crouch it is.</summary>
@@ -795,7 +801,7 @@ public class Cat
     public bool Striking;
     List<Vector3> path = new(); int at; float repath, clock, yowl, think; Player? prey; Vector3 lastSeen, leapFrom, leapTo; bool struck;
     Mode after;
-    readonly Dictionary<int, float> visited = new(); List<(string Name, float X0, float Z0, float X1, float Z1)>? zones;
+    readonly Dictionary<int, float> visited = new(); List<(string Name, float X0, float Z0, float X1, float Z1, float Y)>? zones;
     public int ZonesVisited => visited.Count; public int ZoneCount => zones?.Count ?? 0;
     /// <summary>Where it hasn't been yet tonight (for the self-test).</summary>
     public IEnumerable<string> Unvisited => zones == null ? Enumerable.Empty<string>() : zones.Where((z, i) => !visited.ContainsKey(i)).Select(z => $"{z.Name} ({z.X0:0},{z.Z0:0})-({z.X1:0},{z.Z1:0})");
@@ -806,7 +812,7 @@ public class Cat
     public Vector3 Eye => Pos + new Vector3(0, 1.8f + Ground, 0) + Fwd * 1.3f;
     public bool Bored => State == Mode.Groom;
     /// <summary>Up on the furniture rather than on the floor.</summary>
-    public bool Up => Pos.Y > .6f;
+    public bool Up => Pos.Y - Base > .6f;
 
     bool Hunts(World w, Player p) => p.Active && p.Captured <= 0 && !w.InVent(p);
     static bool Humans(World w) => w.Humans.Count > 0;
@@ -819,7 +825,7 @@ public class Cat
         State = Mode.Search; Timer = 9; if (Up) Down(w, Mode.Search); else Go(w, p);
     }
 
-    int ZoneAt(Vector3 p) { if (zones != null) for (int i = 0; i < zones.Count; i++) { var z = zones[i]; if (p.X > z.X0 && p.X < z.X1 && p.Z > z.Z0 && p.Z < z.Z1) return i; } return -1; }
+    int ZoneAt(Vector3 p) { if (zones != null) for (int i = 0; i < zones.Count; i++) { var z = zones[i]; if (p.X > z.X0 && p.X < z.X1 && p.Z > z.Z0 && p.Z < z.Z1 && p.Y > z.Y - 1 && p.Y < z.Y + Level.StoreyH - 1) return i; } return -1; }
 
     /// <summary>Off to the room or bit of garden it checked longest ago (never-visited ones first), nearer ones winning ties.</summary>
     void NextZone(World w)
@@ -828,10 +834,13 @@ public class Cat
         zones ??= w.Level.CatZones();
         // How far it is on foot: a room seen from the garden (or the garden from a room) is the walk round via the flap.
         var flap = new Vector3(w.Level.BackX, 0, -.5f); bool inside = w.Level.Inside(Pos);
-        float Walk(Vector3 c) => w.Level.Inside(c) == inside ? Vector3.Distance(c, Pos) : Vector3.Distance(Pos, flap) + Vector3.Distance(flap, c);
+        // Another storey is the walk to the stairs and up (or down) them as well.
+        int here = w.Level.StoreyAt(Pos.Y);
+        float Walk(Vector3 c) => (w.Level.Inside(c) == inside ? Vector3.Distance(c, Pos) : Vector3.Distance(Pos, flap) + Vector3.Distance(flap, c))
+            + Math.Abs(w.Level.StoreyAt(c.Y) - here) * 30;
         var order = Enumerable.Range(0, zones.Count).OrderBy(i =>
         {
-            var z = zones[i]; var c = new Vector3((z.X0 + z.X1) / 2, 0, (z.Z0 + z.Z1) / 2);
+            var z = zones[i]; var c = new Vector3((z.X0 + z.X1) / 2, z.Y, (z.Z0 + z.Z1) / 2);
             return (visited.TryGetValue(i, out var t) ? t : -1000) + Walk(c) * .4f + w.Rng.NextSingle() * 8;
         }).ToList();
         foreach (int i in order)
@@ -840,7 +849,7 @@ public class Cat
             var z = zones[i];
             for (int tries = 0; tries < 6; tries++)
             {
-                var goal = w.Level.CatNearestFree(new(z.X0 + w.Rng.NextSingle() * (z.X1 - z.X0), 0, z.Z0 + w.Rng.NextSingle() * (z.Z1 - z.Z0)));
+                var goal = w.Level.CatNearestFree(new(z.X0 + w.Rng.NextSingle() * (z.X1 - z.X0), z.Y, z.Z0 + w.Rng.NextSingle() * (z.Z1 - z.Z0)));
                 Go(w, goal);
                 if (path.Count > 0) { State = Mode.Prowl; return; }
             }
@@ -852,7 +861,7 @@ public class Cat
     // ---- furniture -----------------------------------------------------------------------
     static Box Body(Vector3 p) => new(p + new Vector3(-.45f, .05f, -.45f), p + new Vector3(.45f, 1.5f, .45f));
     /// <summary>Room to stand here: nothing in the way of its body, and something under its paws (or the floor).</summary>
-    static bool Stands(World w, Vector3 p) => !w.Level.Any(Body(p)) && (p.Y < .6f || w.Level.Any(new Box(p + new Vector3(-.3f, -.2f, -.3f), p + new Vector3(.3f, -.01f, .3f))));
+    static bool Stands(World w, Vector3 p) => !w.Level.Any(Body(p)) && (p.Y - w.Level.BaseAt(p.Y) < .6f || w.Level.Any(new Box(p + new Vector3(-.3f, -.2f, -.3f), p + new Vector3(.3f, -.01f, .3f))));
 
     /// <summary>The best place to land within a leap: on top of some piece of furniture big enough for a cat, as close as
     /// possible to where it wants to be, in clear view, and (if <paramref name="closer"/>) actually nearer the bunny.</summary>
@@ -862,7 +871,7 @@ public class Cat
         foreach (var s in w.Level.Solids)
         {
             var b = s.B; float top = b.Max.Y;
-            if (top <= minY || top > maxY || top > 20 || b.Max.X - b.Min.X < 1f || b.Max.Z - b.Min.Z < 1f) continue;
+            if (top <= minY || top > maxY || b.Max.X - b.Min.X < 1f || b.Max.Z - b.Min.Z < 1f) continue;
             if (b.Max.X < Pos.X - 9 || b.Min.X > Pos.X + 9 || b.Max.Z < Pos.Z - 9 || b.Min.Z > Pos.Z + 9) continue;
             var c = new Vector3(Math.Clamp(toward.X, b.Min.X + .45f, b.Max.X - .45f), top, Math.Clamp(toward.Z, b.Min.Z + .45f, b.Max.Z - .45f));
             if (!Stands(w, c)) { c = new((b.Min.X + b.Max.X) / 2, top, (b.Min.Z + b.Max.Z) / 2); if (!Stands(w, c)) continue; }
@@ -891,8 +900,8 @@ public class Cat
         for (float r = 0; r <= 4; r += 1)
             for (int a = 0; a < (r == 0 ? 1 : 8); a++)
             {
-                var q = w.Level.CatNearestFree(new Vector3(near.X + MathF.Sin(a * .785f) * r, 0, near.Z + MathF.Cos(a * .785f) * r));
-                if (OpenAt(w, q)) return new Vector3(q.X, 0, q.Z);
+                var q = w.Level.CatNearestFree(new Vector3(near.X + MathF.Sin(a * .785f) * r, Base, near.Z + MathF.Cos(a * .785f) * r));
+                if (OpenAt(w, q)) return q;
             }
         return null;
     }
@@ -913,14 +922,15 @@ public class Cat
     /// <summary>Back down to the floor, as near as it can land.</summary>
     void Down(World w, Mode then)
     {
-        var f = w.Level.CatNearestFree(Pos + Fwd * 1.5f);
-        Jump(w, new(f.X, 0, f.Z), false, then);
+        var f = w.Level.CatNearestFree(new Vector3(Pos.X, Base, Pos.Z) + Fwd * 1.5f);
+        Jump(w, f, false, then);
     }
     /// <summary>Where to land a pounce on someone: on whatever they're standing on, or the floor.</summary>
     Vector3 Landing(World w, Player p)
     {
         var aim = p.Pos + new Vector3(p.Vel.X, 0, p.Vel.Z) * .25f;
-        if (p.Pos.Y < .6f) { var f = w.Level.CatNearestFree(new(aim.X, 0, aim.Z)); return new(f.X, 0, f.Z); }
+        float pb = w.Level.BaseAt(p.Pos.Y);
+        if (p.Pos.Y - pb < .6f && w.Level.FlightAt(p.Pos) == null) return w.Level.CatNearestFree(new(aim.X, pb, aim.Z));
         var on = new Vector3(aim.X, p.Pos.Y, aim.Z);
         if (Stands(w, on)) return on;
         var here = new Vector3(p.Pos.X, p.Pos.Y, p.Pos.Z); if (Stands(w, here)) return here;
@@ -951,7 +961,7 @@ public class Cat
             if (rise > .8f && Perch(w, prey.Pos, Pos.Y + .3f, Pos.Y + LeapUp, true) is Vector3 up) { Jump(w, up, false, Mode.Chase); return; }
             if (rise < -.8f || flat > 9)
             {
-                if (prey.Pos.Y > .6f && Perch(w, prey.Pos, prey.Pos.Y - 1.5f, Pos.Y - .3f, true) is Vector3 lower) { Jump(w, lower, false, Mode.Chase); return; }
+                if (prey.Pos.Y - w.Level.BaseAt(prey.Pos.Y) > .6f && Perch(w, prey.Pos, prey.Pos.Y - 1.5f, Pos.Y - .3f, true) is Vector3 lower) { Jump(w, lower, false, Mode.Chase); return; }
                 Down(w, Mode.Chase); return;
             }
             if (rise > .8f)
@@ -963,10 +973,12 @@ public class Cat
             return;
         }
         // On the floor: run there, and once underneath something they've climbed, go up after them.
-        if (rise >= ReachUp - .5f && flat < 9 && think <= 0)
+        // (Upstairs or down, it just takes the stairs.)
+        bool sameFloor = w.Level.StoreyAt(prey.Pos.Y) == w.Level.StoreyAt(Pos.Y) && w.Level.FlightAt(prey.Pos) == null && w.Level.FlightAt(Pos) == null;
+        if (sameFloor && rise >= ReachUp - .5f && flat < 9 && think <= 0)
         {
             think = .3f;
-            if (Perch(w, prey.Pos, .6f, LeapUp, true) is Vector3 up) { Jump(w, up, false, Mode.Chase); return; }
+            if (Perch(w, prey.Pos, Base + .6f, Base + LeapUp, true) is Vector3 up) { Jump(w, up, false, Mode.Chase); return; }
             if (flat < 3.5f)
             {
                 if (Open(w)) { State = Mode.Watch; Timer = 12; yowl = 0; openGoal = null; return; }
@@ -1078,11 +1090,14 @@ public class Cat
                     // Nothing to land on after all (it moved, or was too narrow): it drops to whatever's below.
                     if (!Stands(w, Pos))
                     {
-                        var below = Perch(w, Pos, .6f, Pos.Y - .2f, false);
+                        float fb = w.Level.BaseAt(Pos.Y);
+                        var below = Perch(w, Pos, fb + .6f, Pos.Y - .2f, false);
                         if (below is Vector3 b && Vector2.Distance(new(b.X, b.Z), new(Pos.X, Pos.Z)) < 2) Pos = b;
-                        else { var f = w.Level.CatNearestFree(Pos); Pos = new(f.X, 0, f.Z); }
+                        else Pos = w.Level.CatNearestFree(Pos);
                     }
-                    if (!Up) Pos.Y = 0;
+                    // Landed on the stairs, it walks on from there; anywhere else, its floor is its storey's.
+                    Base = w.Level.FlightAt(Pos) != null ? Pos.Y : w.Level.BaseAt(Pos.Y);
+                    if (!Up) Pos.Y = Base;
                     think = .15f; path.Clear(); at = 0;
                     // Pleased with itself after a catch, it sits down for a wash; a miss and it carries on after you.
                     if (struck) { State = Mode.Groom; Timer = 7; Alert = 0; }
@@ -1111,6 +1126,7 @@ public class Cat
                 float align = MathF.Max(0, MathF.Cos(World.Wrap(want - Yaw)));
                 Speed += (speed * align * align - Speed) * (1 - MathF.Exp(-5 * dt)); going = true;
                 moved = MathF.Min(d, Speed * dt); Pos += to / d * moved;
+                Pos.Y += (goal.Y - Pos.Y) * MathF.Min(1, moved / d); Base = Pos.Y; // up or down the stairs
             }
         }
         if (Up && State == Mode.Chase) { moved = new Vector2(Pos.X - pos0.X, Pos.Z - pos0.Z).Length(); going = moved > 0; }
@@ -1119,10 +1135,10 @@ public class Cat
 
         // On the floor it hops up onto sills and steps (the cat flap's sill, the back step) rather than wading through them.
         float gy = 0;
-        if (!Up && State != Mode.Pounce)
+        if (!Up && State != Mode.Pounce && w.Level.FlightAt(Pos) == null)
         {
             var under = w.Level.Hit(new Box(Pos + new Vector3(-.35f, 0, -.35f), Pos + new Vector3(.35f, .6f, .35f)));
-            gy = under != null && under.B.Max.Y < .6f ? under.B.Max.Y : 0;
+            gy = under != null && under.B.Max.Y < Pos.Y + .6f ? MathF.Max(0, under.B.Max.Y - Pos.Y) : 0;
         }
         Ground += (gy - Ground) * (1 - MathF.Exp(-14 * dt));
 
@@ -1214,8 +1230,8 @@ public class World
         // Everyone starts out in the front garden and has to break in.
         for (int i = 0; i < players; i++) { var p = new Player { Id = i, Pos = Level.Start + new Vector3(i * .9f - .4f, 0, 0), Facing = MathF.PI }; Kit(i).Apply(p); Players.Add(p); }
 
-        // Better loot sits higher up.
-        var spots = Level.Spots.OrderBy(s => s.Y + Rng.NextSingle() * 4).ToList();
+        // Better loot sits higher up (off the floor of whichever storey it's on).
+        var spots = Level.Spots.OrderBy(s => Level.Above(s) + Rng.NextSingle() * 4).ToList();
         int count = Math.Min(spots.Count, LootFor(night, players));
         // The vault holds a handful of treasures (5, one more per player, unless the level is short of spots), and those always
         // stay when the other spots are thinned out.
@@ -1245,8 +1261,21 @@ public class World
         // Roughly one vacuum per 20-25 cells of floor; their docks spread over different rooms.
         // The museum has tighter security: an extra vacuum and at least three dusters on patrol.
         var (vacs, dusters) = Security(night, Level.Site);
-        var spread = Level.Rooms.Where(r => r != Level.VentRoom && r != Level.EntryRoom).OrderBy(_ => Rng.Next()).ToList(); if (spread.Count == 0) spread = Level.Rooms.ToList();
-        for (int i = 0; i < vacs; i++) Vacuums.Add(new Vacuum { Pos = i == 0 ? Level.Dock : Level.NearestFree(Level.RandomPoint(Rng, spread[i % spread.Count])), Yaw = -MathF.PI / 2 });
+        // Vacuums don't do stairs, so every storey gets its own: the first docks on the ground floor, the rest take turns
+        // round the storeys (ground floor first), spread over different rooms on each.
+        var floors = new List<Level.Storey> { Level.Main }; floors.AddRange(Level.Storeys.Where(s => s != Level.Main));
+        vacs = Math.Max(vacs, floors.Count);
+        var spreads = floors.Select(s =>
+        {
+            var l = s.Rooms.Where(r => r != Level.VentRoom && r != Level.EntryRoom).OrderBy(_ => Rng.Next()).ToList();
+            return l.Count > 0 ? l : s.Rooms.ToList();
+        }).ToList();
+        for (int i = 0; i < vacs; i++)
+        {
+            int fi = i % floors.Count; var spread = spreads[fi]; var s = floors[fi];
+            var pos = i == 0 ? Level.Dock : Level.NearestFree(Level.RandomPoint(Rng, spread[(i / floors.Count) % spread.Count]), false, s.Index);
+            Vacuums.Add(new Vacuum { Pos = pos, Floor = s.Index, Yaw = -MathF.PI / 2 });
+        }
         var rooms = Level.Rooms.OrderBy(_ => Rng.Next()).ToList();
 
         for (int i = 0; i < dusters; i++)
@@ -1267,25 +1296,26 @@ public class World
             if (pool.Count == 0) pool = Enumerable.Range(0, zones.Count).Where(i => !taken.Contains(i)).ToList(); if (pool.Count == 0) pool = Enumerable.Range(0, zones.Count).ToList();
             int li = pool.OrderByDescending(i => Vector3.Distance(new((zones[i].X0 + zones[i].X1) / 2, 0, (zones[i].Z0 + zones[i].Z1) / 2), Level.Start)).Take(3).OrderBy(_ => Rng.Next()).First();
             taken.Add(li); var lair = zones[li];
-            var nap = Level.CatNearestFree(new((lair.X0 + lair.X1) / 2, 0, (lair.Z0 + lair.Z1) / 2));
+            var nap = Level.CatNearestFree(new((lair.X0 + lair.X1) / 2, lair.Y, (lair.Z0 + lair.Z1) / 2));
             int coat = k == 0 ? (coat0 = Rng.Next(4)) : (coat0 + k * 2) % 4;   // a different coat, so you can tell them apart
-            Cats.Add(new Cat { Pos = nap, Coat = coat, Yaw = Rng.NextSingle() * 6.28f, State = Cat.Mode.Sit, Timer = 3 + Rng.NextSingle() * 3 });
+            Cats.Add(new Cat { Pos = nap, Base = nap.Y, Coat = coat, Yaw = Rng.NextSingle() * 6.28f, State = Cat.Mode.Sit, Timer = 3 + Rng.NextSingle() * 3 });
         }
     }
 
     public static float Wrap(float a) => MathF.IEEERemainder(a, MathF.Tau);
     public static float TurnTo(float a, float b, float max) => a + Math.Clamp(Wrap(b - a), -max, max);
     public void Emit(Ev k, Vector3 p, string t = "", int pl = -1) => Events.Add(new Event(k, p, t, pl));
-    public bool InVent(Player p) => p.Pos.Y < 1.6f && MathF.Abs(p.Pos.X - Level.Vent.X) < 1.9f && MathF.Abs(p.Pos.Z - Level.Vent.Z) < 1.7f;
+    public bool InVent(Player p) => p.Pos.Y < 1.6f && p.Pos.Y > -.5f && MathF.Abs(p.Pos.X - Level.Vent.X) < 1.9f && MathF.Abs(p.Pos.Z - Level.Vent.Z) < 1.7f;
     /// <summary>A sound that carries <paramref name="radius"/>. With <paramref name="vacuums"/> off, only the people and the cat
     /// react: the vacuums are only ever called in by a person (or by hearing you themselves).</summary>
     public void Noise(Vector3 p, float radius, bool vacuums = true)
     {
         if (vacuums) foreach (var v in Vacuums) if (Vector2.Distance(new(v.Pos.X, v.Pos.Z), new(p.X, p.Z)) < radius) v.Hear(this, p);
         // People hear a little less far than the vacuum's microphones, and only once you're indoors.
-        if (Level.Inside(p)) foreach (var h in Humans) if (Vector2.Distance(new(h.Pos.X, h.Pos.Z), new(p.X, p.Z)) < radius * .8f) h.Hear(this, p);
+        // (A floor or two between deadens it: only the storey it's on, give or take the stairs.)
+        if (Level.Inside(p)) foreach (var h in Humans) if (MathF.Abs(h.Pos.Y - p.Y) < 10 && Vector2.Distance(new(h.Pos.X, h.Pos.Z), new(p.X, p.Z)) < radius * .8f) h.Hear(this, p);
         // The cat's ears work indoors and out.
-        foreach (var c in Cats) if (Vector2.Distance(new(c.Pos.X, c.Pos.Z), new(p.X, p.Z)) < radius * .9f) c.Hear(this, p);
+        foreach (var c in Cats) if (MathF.Abs(c.Pos.Y - p.Y) < 10 && Vector2.Distance(new(c.Pos.X, c.Pos.Z), new(p.X, p.Z)) < radius * .9f) c.Hear(this, p);
     }
 
     /// <summary>The cat meowing: whoever's on duty hears it from anywhere in the house and comes to see what it's found
@@ -1294,7 +1324,7 @@ public class World
     {
         var lv = Level;
         foreach (var h in Humans)
-            h.Hear(this, lv.NearestFree(new Vector3(Math.Clamp(p.X, 1.5f, lv.W - 1.5f), 0, Math.Clamp(p.Z, 1.5f, lv.HouseD - 1.5f)), true));
+            h.Hear(this, lv.NearestFree(new Vector3(Math.Clamp(p.X, 1.5f, lv.W - 1.5f), p.Y, Math.Clamp(p.Z, 1.5f, lv.HouseD - 1.5f)), true));
     }
 
     public void Scatter(Player p, int n)
@@ -1365,7 +1395,7 @@ public class World
                 if (vy < -4) l.Vel.Y = -vy * .3f; else if (hit < 1.5f) l.Resting = true;
                 l.Vel.X *= .55f; l.Vel.Z *= .55f;
             }
-            if (Vector2.Distance(new(l.Pos.X, l.Pos.Z), new(Level.Vent.X, Level.Vent.Z)) < 1.6f && l.Pos.Y < 1) Bank(l);
+            if (Vector2.Distance(new(l.Pos.X, l.Pos.Z), new(Level.Vent.X, Level.Vent.Z)) < 1.6f && l.Pos.Y < 1 && l.Pos.Y > -.5f) Bank(l);
         }
         // Touching the vent stashes everything stuck to you.
         bool leaving = false; int active = 0, ready = 0;
